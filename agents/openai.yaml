@@ -1,0 +1,4 @@
+interface:
+  display_name: "Humanized Article Restorer"
+  short_description: "Restore a humanized article onto its original DOCX structure and links, and re-check it against the knowledge pack"
+  default_prompt: "Use $restore-humanized-article to restore this humanized article onto its original DOCX and re-check its knowledge-base citations."

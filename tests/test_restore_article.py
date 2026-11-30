@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""A humanized article is put back on its original DOCX skeleton and re-checked against its material pack."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "restore_article.py"
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import restore_article as ra  # noqa: E402
+
+COMPILE = next((p for p in [ROOT.parent / "compile-enterprise-knowledge" / "scripts",
+                            Path.home() / ".codex/skills/compile-enterprise-knowledge/scripts"]
+                if (p / "check_article.py").is_file()), None)
+
+NS = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+      'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"')
+LINK = "https://www.example.com/products/widget"
+
+
+def para(text: str, style: str = "", bold: bool = False) -> str:
+    ppr = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>' if style else ""
+    rpr = "<w:rPr><w:b/></w:rPr>" if bold else ""
+    return f"<w:p>{ppr}<w:r>{rpr}<w:t xml:space=\"preserve\">{text}</w:t></w:r></w:p>"
+
+
+def link_para(before: str, anchor: str, after: str) -> str:
+    return (f'<w:p><w:r><w:t xml:space="preserve">{before}</w:t></w:r><w:hyperlink r:id="rId9"><w:r><w:rPr><w:b/>'
+            f'<w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr><w:t>{anchor}</w:t></w:r></w:hyperlink>'
+            f'<w:r><w:t xml:space="preserve">{after}</w:t></w:r></w:p>')
+
+
+def table(rows: list[list[str]]) -> str:
+    trs = "".join("<w:tr>" + "".join(f"<w:tc>{para(c)}</w:tc>" for c in r) + "</w:tr>" for r in rows)
+    return f"<w:tbl><w:tblPr/>{trs}</w:tbl>"
+
+
+def make_docx(path: Path, body: str, link: bool = True) -> None:
+    rels = ('<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + (f'<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+               f'Target="{LINK}" TargetMode="External"/>' if link else "") + "</Relationships>")
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                   '<Default Extension="xml" ContentType="application/xml"/></Types>')
+        z.writestr("word/document.xml", f'<?xml version="1.0"?><w:document {NS}><w:body>{body}<w:sectPr/></w:body></w:document>')
+        z.writestr("word/_rels/document.xml.rels", rels)
+
+
+ORIGINAL = "".join([
+    para("Widget Panels for Meeting Rooms", "Heading1"),
+    para("A meeting room screen must let people share quickly and keep working when the network changes."),
+    para("Network Planning", "Heading2"),
+    para("Local projection requires the sender and receiver on the same LAN, and 5G Wi-Fi is recommended."),
+    link_para("Pick a ", "widget panel", " that fits the room."),
+    table([["Need", "Choice"], ["Many screens", "Nine-screen mode with 1509 activation"]]),
+    para("FAQ", "Heading2"),
+    para("Does the panel need setup?", "Heading3"),
+    para("Yes. Mac senders may need four permissions before the first share."),
+])
+
+HUMANIZED = "".join(para(t, bold=True) for t in [
+    "Widget Panels",
+    "It is not enough for a meeting room screen to look good; sharing must be quick and survive network changes.",
+    "Planning the network",
+    "Senders and receivers should all be on one local network, preferably over 5GHz.",
+    "The right size of panel will depend on the room.",
+    "Need", "Choice", "Many screens", "Up to 9 screens",
+    "Common questions",
+    "Is any preparation needed?",
+    "Yes. Macs will need several permissions before they first share.",
+])
+
+PACK_MD = """# 写作资料包
+
+## 一、客户专属事实（可以代表公司写）
+
+### 产品-Widget#投屏
+
+[K1] 本地投屏要求接收端与发射端处于同一局域网，建议使用 5G Wi-Fi。
+
+[K2] 九分屏限定 1509 激活版本。
+
+[K3] Mac 首次投屏需完成四项授权。
+"""
+
+FACTS = [{"id": "K1", "text": "本地投屏要求接收端与发射端处于同一局域网，建议使用 5G Wi-Fi。", "layer": "客户知识", "page": "产品-Widget", "section": "投屏", "sources": []},
+         {"id": "K2", "text": "九分屏限定 1509 激活版本。", "layer": "客户知识", "page": "产品-Widget", "section": "投屏", "sources": []},
+         {"id": "K3", "text": "Mac 首次投屏需完成四项授权。", "layer": "客户知识", "page": "产品-Widget", "section": "投屏", "sources": []}]
+
+OUTLINE = """---
+task_key: 2026-01-01-T-widget
+vault: ""
+writing_skill: test-writer
+outline_status: 已确认
+status: 已交付
+title_or_topic: Widget Panels for Meeting Rooms
+constraints: 20–200 英文词
+---
+
+## 大纲
+
+- H1 Widget Panels for Meeting Rooms
+- Network Planning
+- FAQ
+
+## 交付记录
+
+- 最终交付：test
+"""
+
+OLD_CITES = """| 文章原文 | 引用 |
+| --- | --- |
+| Local projection requires the sender and receiver on the same LAN, and 5G Wi-Fi is recommended. | K1 |
+| Nine-screen mode with 1509 activation | K2 |
+| Mac senders may need four permissions before the first share. | K3 |
+"""
+
+
+def run(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, encoding="utf-8")
+
+
+class RestoreTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.deliver = base / "交付"
+        self.deliver.mkdir()
+        self.original = self.deliver / "Widget Panels for Meeting Rooms.docx"
+        self.humanized = self.deliver / "humanized.docx"
+        make_docx(self.original, ORIGINAL)
+        make_docx(self.humanized, HUMANIZED, link=False)
+        self.record = base / "kb" / "04_文章任务" / "10_写作记录" / "2026-01-01-T-widget"
+        self.record.mkdir(parents=True)
+        (self.record / "大纲.md").write_text(OUTLINE, encoding="utf-8")
+        (self.record / "资料包.md").write_text(PACK_MD, encoding="utf-8")
+        (self.record / "资料包.json").write_text(json.dumps({"facts": FACTS}, ensure_ascii=False), encoding="utf-8")
+        (self.record / "引用表.md").write_text(OLD_CITES, encoding="utf-8")
+        (self.record / "引用追溯.md").write_text("原文版追溯\n", encoding="utf-8")
+        (self.record / "核对提示.md").write_text("原文版提示\n", encoding="utf-8")
+        self.work = self.record / "降AI还原" / "humanized"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def prepare(self) -> dict:
+        res = run("prepare", "--original", str(self.original), "--humanized", str(self.humanized),
+                  "--vault", str(self.record.parents[2]))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads(res.stdout)
+
+    def test_alignment_follows_order_despite_rewording(self) -> None:
+        units = ra.original_units(self.original)
+        pairs = ra.align([u["text"] for u in units], ra.humanized_units(self.humanized))
+        self.assertEqual(pairs, [[i] for i in range(len(units))])
+
+    def test_style_flags_absolute_wording_and_spelling(self) -> None:
+        ref = "Brightness should be confirmed for each model, and authorization is needed."
+        self.assertEqual(ra.spelling_convention(ref), "US")
+        flags = ra.style_flags("All models are guaranteed; authorisation and colour vary.", ref, "US")
+        self.assertTrue(any("all models" in f.lower() for f in flags))
+        self.assertTrue(any("guaranteed" in f for f in flags))
+        self.assertTrue(any("authorisation" in f and "colour" in f for f in flags))
+        self.assertEqual(ra.style_flags("All models share one resolution.", "All models share 4K.", "US"), [])
+        self.assertEqual(ra.style_flags("Otherwise, the enterprise can advertise this.", "", "US"), [])
+        self.assertTrue(ra.style_flags("Check the color.", "", "UK"))
+
+    def test_prepare_finds_record_by_title_and_lists_decisions(self) -> None:
+        out = self.prepare()
+        self.assertEqual(Path(out["record"]), self.record)
+        decisions = json.loads((self.work / "decisions.json").read_text(encoding="utf-8"))
+        plan = json.loads((self.work / "plan.json").read_text(encoding="utf-8"))
+        by_text = {u["original"]: u for u in plan["units"]}
+        self.assertTrue(by_text["Network Planning"]["locked"])
+        self.assertFalse(by_text["Does the panel need setup?"]["locked"])
+        cited = {u["id"] for u in plan["units"] if u["old_cites"]}
+        linked = {u["id"] for u in plan["units"] if u["links"]}
+        self.assertEqual(set(decisions), cited | linked)
+        self.assertEqual(out["unplaced_old_cites"], 0)
+        sheet = (self.work / "工作单.md").read_text(encoding="utf-8")
+        self.assertIn("[K2] 九分屏限定 1509 激活版本。", sheet)
+
+    def test_build_refuses_pending_and_missing_anchor(self) -> None:
+        self.prepare()
+        res = run("build", "--work", str(self.work))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("没核对", res.stderr)
+        decisions = json.loads((self.work / "decisions.json").read_text(encoding="utf-8"))
+        for d in decisions.values():
+            d["status"] = "已核对"
+        (self.work / "decisions.json").write_text(json.dumps(decisions, ensure_ascii=False), encoding="utf-8")
+        res = run("build", "--work", str(self.work))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("widget panel", res.stderr)
+
+    @unittest.skipUnless(COMPILE, "compile-enterprise-knowledge/scripts/check_article.py not found")
+    def test_build_and_finalize(self) -> None:
+        self.prepare()
+        plan = json.loads((self.work / "plan.json").read_text(encoding="utf-8"))
+        ids = {u["original"]: u["id"] for u in plan["units"]}
+        fixes = {
+            "Local projection requires the sender and receiver on the same LAN, and 5G Wi-Fi is recommended.":
+                ("Senders and receivers should all be on one local network, preferably over 5G Wi-Fi.", "K1", True),
+            "Pick a widget panel that fits the room.": ("The right size of widget panel will depend on the room.", None, False),
+            "Nine-screen mode with 1509 activation": ("Up to 9 screens with 1509 activation", "K2", True),
+            "Yes. Mac senders may need four permissions before the first share.":
+                ("Yes. Macs may need four permissions before they first share.", "K3", True),
+        }
+        decisions = json.loads((self.work / "decisions.json").read_text(encoding="utf-8"))
+        for orig, (text, fid, fixed) in fixes.items():
+            decisions[ids[orig]] = {"status": "已核对", "minimal": text, "fixed": fixed, "note": "test",
+                                    "cites": [{"quote": text, "ids": [fid]}] if fid else []}
+        (self.work / "decisions.json").write_text(json.dumps(decisions, ensure_ascii=False), encoding="utf-8")
+        res = run("build", "--work", str(self.work))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        report = (self.work / "质量报告.md").read_text(encoding="utf-8")
+        self.assertNotIn("❌", report)
+
+        for label, expect in [("最小改动", "preferably over 5G Wi-Fi"), ("整句回原文", "5G Wi-Fi is recommended")]:
+            out = self.deliver / f"humanized-还原-{label}.docx"
+            xml, rels = ra.read_docx(out)
+            self.assertIn("Widget Panels for Meeting Rooms", xml)
+            self.assertIn('<w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t xml:space="preserve">Network Planning', xml)
+            self.assertIn('<w:t xml:space="preserve">FAQ</w:t>', xml)
+            self.assertNotIn("Common questions", xml)
+            self.assertIn("Is any preparation needed?", xml)
+            self.assertIn('<w:hyperlink r:id="rId9">', xml)
+            self.assertEqual(rels["rId9"], LINK)
+            self.assertEqual(xml.count("<w:tbl>"), 1)
+            self.assertIn(expect, xml)
+            self.assertNotIn("5GHz", xml)
+
+        res = run("finalize", "--work", str(self.work), "--version", "minimal")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.record / "_原文版" / "引用表.md").read_text(encoding="utf-8"), OLD_CITES)
+        self.assertIn("preferably over 5G Wi-Fi", (self.record / "引用表.md").read_text(encoding="utf-8"))
+        self.assertIn("通过", (self.record / "引用追溯.md").read_text(encoding="utf-8"))
+        self.assertIn("降AI还原", (self.record / "大纲.md").read_text(encoding="utf-8"))
+
+        res = run("finalize", "--work", str(self.work), "--version", "revert")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.record / "_原文版" / "引用表.md").read_text(encoding="utf-8"), OLD_CITES)
+        self.assertEqual(len(list((self.record / "_历史").iterdir())), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
