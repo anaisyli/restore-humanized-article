@@ -43,15 +43,31 @@ def table(rows: list[list[str]]) -> str:
     return f"<w:tbl><w:tblPr/>{trs}</w:tbl>"
 
 
-def make_docx(path: Path, body: str, link: bool = True) -> None:
+DRAWING = ('<w:r><w:drawing><wp:inline><wp:docPr id="1" name="Picture 1" descr="widget panel in a meeting room"/>'
+           '<a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rId5"/></pic:blipFill></pic:pic>'
+           '</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>')
+TEXTBOX = ('<w:r><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t>Callout text</w:t></w:r></w:p>'
+           '</w:txbxContent></v:textbox></v:shape></w:pict></w:r>')
+STYLES = ('<?xml version="1.0"?><w:styles ' + NS + '>'
+          '<w:style w:type="paragraph" w:styleId="1"><w:name w:val="heading 1"/></w:style>'
+          '<w:style w:type="paragraph" w:styleId="2"><w:name w:val="heading 2"/></w:style></w:styles>')
+
+
+def make_docx(path: Path, body: str, link: bool = True, styles: str = "") -> None:
     rels = ('<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
             + (f'<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
-               f'Target="{LINK}" TargetMode="External"/>' if link else "") + "</Relationships>")
+               f'Target="{LINK}" TargetMode="External"/>' if link else "")
+            + ('<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+               'Target="media/image1.png"/>' if "rId5" in body else "") + "</Relationships>")
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
                    '<Default Extension="xml" ContentType="application/xml"/></Types>')
         z.writestr("word/document.xml", f'<?xml version="1.0"?><w:document {NS}><w:body>{body}<w:sectPr/></w:body></w:document>')
         z.writestr("word/_rels/document.xml.rels", rels)
+        if styles:
+            z.writestr("word/styles.xml", styles)
+        if "rId5" in body:
+            z.writestr("word/media/image1.png", b"\x89PNG fake image bytes")
 
 
 ORIGINAL = "".join([
@@ -173,6 +189,50 @@ class RestoreTest(unittest.TestCase):
         self.assertEqual(ra.style_flags("Otherwise, the enterprise can advertise this.", "", "US"), [])
         self.assertTrue(ra.style_flags("Check the color.", "", "UK"))
 
+    def test_images_textboxes_and_localized_heading_styles_survive(self) -> None:
+        body = ("<w:p><w:pPr><w:pStyle w:val=\"1\"/></w:pPr><w:r><w:t>Widget Panels for Meeting Rooms</w:t></w:r></w:p>"
+                + f"<w:p>{DRAWING}</w:p>"
+                + f"<w:p>{DRAWING}<w:r><w:t xml:space=\"preserve\">Figure 1. A panel in a small room.</w:t></w:r></w:p>"
+                + f"<w:p><w:bookmarkStart w:id=\"0\" w:name=\"net\"/><w:r><w:t>Plan the network early.</w:t></w:r>{TEXTBOX}<w:bookmarkEnd w:id=\"0\"/></w:p>"
+                + "<w:p><w:pPr><w:pStyle w:val=\"2\"/></w:pPr><w:r><w:t>FAQ</w:t></w:r></w:p>")
+        src, dest = self.deliver / "img.docx", self.deliver / "img-out.docx"
+        make_docx(src, body, link=False, styles=STYLES)
+        units = ra.original_units(src)
+        self.assertEqual([u["kind"] for u in units], ["h1", "para", "para", "h2"])
+        self.assertNotIn("Callout", " ".join(u["text"] for u in units))
+        texts = {u["id"]: u["text"].upper() for u in units}
+        ra.write_docx(src, units, texts, dest)
+        xml, _, _ = ra.read_docx(dest)
+        self.assertEqual(ra.docx_inventory(dest), ra.docx_inventory(src))
+        self.assertEqual(xml.count("<w:drawing>"), 2)
+        self.assertIn("FIGURE 1. A PANEL IN A SMALL ROOM.", xml)
+        self.assertLess(xml.index("<w:drawing>", xml.index("<w:drawing>") + 1), xml.index("FIGURE 1"))
+        self.assertIn("<w:t>Callout text</w:t>", xml)
+        self.assertLess(xml.index("PLAN THE NETWORK EARLY."), xml.index("Callout text"))
+        self.assertIn('<w:bookmarkStart w:id="0" w:name="net"/>', xml)
+        with zipfile.ZipFile(dest) as z:
+            self.assertEqual(z.read("word/media/image1.png"), b"\x89PNG fake image bytes")
+
+    def test_humanized_text_paste_is_accepted(self) -> None:
+        txt = self.deliver / "humanized.txt"
+        txt.write_text("# Widget Panels\n\nIt is **not** enough to look good.\n\n- First point\n| Need | Choice |\n|---|---|\n| A | B |\n",
+                       encoding="utf-8")
+        self.assertEqual(ra.humanized_units(txt), ["Widget Panels", "It is not enough to look good.", "First point",
+                                                   "Need", "Choice", "A", "B"])
+
+    def test_cross_industry_terms_and_scope(self) -> None:
+        ref = "The DN50 butterfly valve uses a PTFE seat rated to PN16."
+        flags = ra.term_flags("The 2-inch flap valve uses a Teflon seat rated to PN16.", ref, ["butterfly valve"])
+        self.assertEqual(len(flags), 1)
+        for t in ("DN50", "PTFE", "butterfly valve"):
+            self.assertIn(t, flags[0])
+        self.assertNotIn("PN16", flags[0])
+        absolute = ra.absolute_re(ra.keyword_nouns(["butterfly valves", "self-ordering kiosk"]))
+        self.assertTrue(ra.style_flags("All our valves are tested.", "Valves are tested.", "US", absolute))
+        self.assertTrue(ra.style_flags("Every kiosk ships fast.", "Kiosks ship fast.", "US", absolute))
+        self.assertTrue(ra.style_flags("Every fabric grade works.", "Grades vary.", "US", absolute))
+        self.assertEqual(ra.style_flags("Alle Ventile sind geprüft.", "", "US", absolute, "de"), [])
+
     def test_prepare_finds_record_by_title_and_lists_decisions(self) -> None:
         out = self.prepare()
         self.assertEqual(Path(out["record"]), self.record)
@@ -226,7 +286,7 @@ class RestoreTest(unittest.TestCase):
 
         for label, expect in [("最小改动", "preferably over 5G Wi-Fi"), ("整句回原文", "5G Wi-Fi is recommended")]:
             out = self.deliver / f"humanized-还原-{label}.docx"
-            xml, rels = ra.read_docx(out)
+            xml, rels, _ = ra.read_docx(out)
             self.assertIn("Widget Panels for Meeting Rooms", xml)
             self.assertIn('<w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t xml:space="preserve">Network Planning', xml)
             self.assertIn('<w:t xml:space="preserve">FAQ</w:t>', xml)
@@ -249,6 +309,10 @@ class RestoreTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual((self.record / "_原文版" / "引用表.md").read_text(encoding="utf-8"), OLD_CITES)
         self.assertEqual(len(list((self.record / "_历史").iterdir())), 1)
+        res = run("finalize", "--work", str(self.work), "--version", "revert")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        outline = (self.record / "大纲.md").read_text(encoding="utf-8")
+        self.assertEqual(outline.count("降AI还原（"), 2)
 
 
 if __name__ == "__main__":

@@ -35,6 +35,23 @@ BLOCK_RE = re.compile(r"(?s)<w:tbl>.*?</w:tbl>|<w:p(?=[ >/])[^>]*/>|<w:p(?=[ >])
 PARA_RE = re.compile(r"(?s)<w:p(?=[ >/])[^>]*/>|<w:p(?=[ >])[^>]*>.*?</w:p>")
 PIECE_RE = re.compile(r"(?s)<w:hyperlink\b[^>]*>.*?</w:hyperlink>|<w:r(?=[ >])[^>]*>.*?</w:r>|<w:r/>")
 TEXT_RE = re.compile(r"(?s)<w:t(?:\s[^>]*)?>(.*?)</w:t>|<w:t(?:\s[^>]*)?/>|<w:(tab|br|cr)\b[^>]*/>")
+# Text boxes hold their own <w:p> elements; they are masked so paragraph regexes never cut into them.
+TXBX_RE = re.compile(r"(?s)<w:txbxContent>.*?</w:txbxContent>")
+MEDIA_RE = re.compile(r"<w:(?:drawing|pict|object)\b")
+MASK_RE = re.compile("\x00TXBX(\\d+)\x00")
+
+
+def mask_textboxes(xml: str) -> tuple[str, list[str]]:
+    store: list[str] = []
+
+    def rep(m: re.Match) -> str:
+        store.append(m.group(0))
+        return f"\x00TXBX{len(store) - 1}\x00"
+    return TXBX_RE.sub(rep, xml), store
+
+
+def unmask_textboxes(xml: str, store: list[str]) -> str:
+    return MASK_RE.sub(lambda m: store[int(m.group(1))], xml)
 
 
 def run_text(xml: str) -> str:
@@ -52,30 +69,42 @@ def para_style(p: str) -> str:
     return m.group(1) if m else ""
 
 
-def kind_of(style: str, p: str) -> str:
-    s = style.lower().replace(" ", "")
-    m = re.match(r"(?:heading|标题)(\d)", s)
+def kind_of(style_name: str, p: str) -> str:
+    """Heading/list detection by the style's display name (styleIds differ by Word language, e.g. "1" for 标题 1)."""
+    s = style_name.lower().replace(" ", "")
+    m = re.match(r"(?:heading|标题|überschrift|titre|título|titolo|kop)(\d)", s)
     if m:
         return f"h{m.group(1)}"
-    if s == "title":
+    if s in {"title", "标题"}:
         return "h1"
-    if "list" in s or "<w:numPr>" in p:
+    lvl = re.search(r'<w:outlineLvl w:val="(\d)"', p)
+    if lvl and int(lvl.group(1)) < 6:
+        return f"h{int(lvl.group(1)) + 1}"
+    if "list" in s or "列表" in s or "<w:numPr>" in p:
         return "list"
     return "para"
 
 
 def parse_paragraph(p: str, rels: dict[str, str]) -> dict[str, Any]:
-    text, links, rprs, link_rpr = [], [], [], {}
+    """Text, links, and the non-text pieces (images, text boxes, bookmarks) that must survive the rewrite."""
+    text, links, rprs, link_rpr, before, after = [], [], [], {}, [], []
     for m in PIECE_RE.finditer(p):
         piece = m.group(0)
         if piece.startswith("<w:hyperlink"):
-            rid = re.search(r'r:id="([^"]+)"', piece)
+            attrs = re.match(r"<w:hyperlink\b([^>]*)>", piece).group(1).strip()
+            rid = re.search(r'r:id="([^"]+)"', attrs)
+            bookmark = re.search(r'w:anchor="([^"]+)"', attrs)
             anchor = run_text(piece)
-            if rid and anchor.strip():
+            if anchor.strip() and (rid or bookmark):
                 rp = re.search(r"(?s)<w:rPr>.*?</w:rPr>", piece)
-                links.append({"rid": rid.group(1), "anchor": anchor, "target": rels.get(rid.group(1), "")})
-                link_rpr[rid.group(1)] = rp.group(0) if rp else ""
+                target = rels.get(rid.group(1), "") if rid else "#" + bookmark.group(1)
+                links.append({"attrs": attrs, "anchor": anchor, "target": target})
+                link_rpr[attrs] = rp.group(0) if rp else ""
             text.append(anchor)
+            continue
+        if MEDIA_RE.search(piece) or MASK_RE.search(piece):
+            # Image / text-box runs are kept whole, before or after the text as they were.
+            (after if "".join(text).strip() else before).append(piece)
             continue
         t = run_text(piece)
         if t:
@@ -83,24 +112,45 @@ def parse_paragraph(p: str, rels: dict[str, str]) -> dict[str, Any]:
             rprs.append(rp.group(0) if rp else "")
             text.append(t)
     return {"text": "".join(text), "links": links, "rpr": rprs[0] if rprs else "",
-            "link_rpr": link_rpr, "mixed_format": len(set(rprs)) > 1}
+            "link_rpr": link_rpr, "mixed_format": len(set(rprs)) > 1,
+            "keep_before": re.findall(r"<w:bookmarkStart\b[^>]*/>", p) + before,
+            "keep_after": after + re.findall(r"<w:bookmarkEnd\b[^>]*/>", p),
+            "media": len(MEDIA_RE.findall(p))}
 
 
-def read_docx(path: Path) -> tuple[str, dict[str, str]]:
+def read_docx(path: Path) -> tuple[str, dict[str, str], dict[str, str]]:
+    """document.xml, relationship targets, and styleId -> style display name."""
     with zipfile.ZipFile(path) as z:
+        names = z.namelist()
         xml = z.read("word/document.xml").decode("utf-8")
-        rels_xml = z.read("word/_rels/document.xml.rels").decode("utf-8") if "word/_rels/document.xml.rels" in z.namelist() else ""
+        rels_xml = z.read("word/_rels/document.xml.rels").decode("utf-8") if "word/_rels/document.xml.rels" in names else ""
+        styles_xml = z.read("word/styles.xml").decode("utf-8") if "word/styles.xml" in names else ""
     rels = {}
     for tag in re.findall(r"<Relationship\b[^>]*>", rels_xml):
         rid, target = re.search(r'Id="([^"]+)"', tag), re.search(r'Target="([^"]+)"', tag)
         if rid and target:
             rels[rid.group(1)] = unescape(target.group(1))
-    return xml, rels
+    styles = {}
+    for sid, body in re.findall(r'(?s)<w:style\b[^>]*w:styleId="([^"]+)"[^>]*>(.*?)</w:style>', styles_xml):
+        name = re.search(r'<w:name w:val="([^"]+)"', body)
+        styles[sid] = name.group(1) if name else sid
+    return xml, rels, styles
+
+
+def docx_inventory(path: Path) -> dict[str, int]:
+    """Images, text boxes, tables and links of a DOCX, to prove nothing was lost in the rewrite."""
+    xml, _, _ = read_docx(path)
+    with zipfile.ZipFile(path) as z:
+        media = sum(1 for n in z.namelist() if n.startswith("word/media/"))
+    return {"图片": len(re.findall(r"<w:drawing\b|<w:pict\b", xml)), "媒体文件": media,
+            "文本框": len(TXBX_RE.findall(xml)), "表格": xml.count("<w:tbl>"), "链接": xml.count("<w:hyperlink")}
 
 
 def original_units(path: Path) -> list[dict[str, Any]]:
-    """Text-bearing units of the original, in reading order, with their XML spans for rewriting."""
-    xml, rels = read_docx(path)
+    """Text-bearing units of the original, in reading order, with their XML spans (text boxes masked) for rewriting.
+    Paragraphs without text (pure images, spacing) are not units and stay untouched."""
+    raw, rels, styles = read_docx(path)
+    xml, _ = mask_textboxes(raw)
     units: list[dict[str, Any]] = []
     heading = ""
     tcount = 0
@@ -120,7 +170,7 @@ def original_units(path: Path) -> list[dict[str, Any]]:
         if not info["text"].strip():
             continue
         style = para_style(block)
-        kind = kind_of(style, block)
+        kind = kind_of(styles.get(style, style), block)
         if kind.startswith("h"):
             heading = info["text"].strip()
         units.append({**info, "kind": kind, "style": style, "where": "", "section": heading, "xml": block})
@@ -130,7 +180,24 @@ def original_units(path: Path) -> list[dict[str, Any]]:
 
 
 def humanized_units(path: Path) -> list[str]:
-    xml, _ = read_docx(path)
+    """Humanized paragraphs from a DOCX, or from .txt/.md pasted out of a web humanizer (one paragraph per line)."""
+    if path.suffix.lower() in {".txt", ".md", ".markdown"}:
+        out = []
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line or re.fullmatch(r"\|?[\s:|-]+\|?", line):
+                continue
+            if line.startswith("|"):
+                out += [c.strip() for c in line.strip("|").split("|") if c.strip()]
+                continue
+            line = re.sub(r"^(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)", "", line)
+            line = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: m.group(1) or m.group(2), line)
+            line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line).strip()
+            if line:
+                out.append(line)
+        return out
+    xml, _, _ = read_docx(path)
+    xml, _ = mask_textboxes(xml)
     out = []
     for p in PARA_RE.finditer(xml):
         t = re.sub(r"\s+", " ", run_text(p.group(0))).strip()
@@ -146,10 +213,18 @@ from into than then so such can may must should would will not no yes all any ea
 
 
 def _feats(s: str) -> tuple[set[str], set[str]]:
-    words = re.findall(r"[a-z0-9]+", s.lower())
+    words = re.findall(r"\w+", s.lower())
     content = {w[:5] for w in words if w not in STOP and len(w) > 2}
-    hard = {w.lower() for w in re.findall(r"\b\w*\d\w*\b|\b[A-Z][A-Za-z]*[A-Z]\w*\b|\b(?:Windows|Mac|Android|AirPlay|TranScreen)\b", s)}
-    return content, hard
+    return content, {t.lower() for t in hard_terms(s)}
+
+
+HARD_RE = re.compile(r"(?<![\w.])(?=[\w.+/-]*\d)[\w.+/-]*\w|\b[A-Z]{2,}[A-Za-z0-9]*\b|\b[A-Z][a-z]+[A-Z]\w*\b|\b\w+\.(?:exe|app|apk|dll)\b")
+
+
+def hard_terms(s: str) -> list[str]:
+    """Industry-neutral 'hard' tokens: anything with a digit (DN50, IP65, 3840, 1509, M12), acronyms (PTFE, HID, OPS),
+    CamelCase names (ProMax, TranScreen) and program files."""
+    return list(dict.fromkeys(t for t in HARD_RE.findall(s) if len(t) >= 2 or t.isdigit()))
 
 
 def _jac(a: set[str], b: set[str]) -> float:
@@ -220,10 +295,31 @@ def align(orig: list[str], hum: list[str]) -> list[list[int]]:
 
 # ---------------------------------------------------------------- style reminders (absolute wording, UK/US spelling)
 
-ABSOLUTE_RE = re.compile(
-    r"\b(?:all|every)\s+(?:(?:T\s+Series|[A-Z][\w-]*)\s+)?(?:models?|products?|panels?|displays?|devices?|screens?|units?|versions?|series)\b"
-    r"|\b(?:always|never|guarantee[sd]?|guaranteed|without exception|fully compatible|completely|100\s?%)\b"
-    r"|\bany\s+(?:device|mac|pc|laptop|phone|platform|network|room|meeting software)s?\b", re.I)
+# Industry-neutral nouns a scope claim usually ranges over; each article adds the head nouns of its own keywords
+# (e.g. "panel", "valve", "kiosk", "fabric") so the check follows the product without hard-coding any industry.
+GENERIC_NOUNS = ["model", "product", "item", "unit", "variant", "version", "size", "series", "type", "grade", "material",
+                 "part", "component", "device", "machine", "system", "option", "configuration", "application", "solution",
+                 "accessory", "range", "line", "customer", "order", "project", "market", "industry", "platform", "user"]
+
+
+def keyword_nouns(keywords: list[str]) -> list[str]:
+    out = []
+    for k in keywords:
+        words = re.findall(r"[A-Za-z]+", k)
+        if words:
+            out.append(re.sub(r"(?<=[^s])s$", "", words[-1].lower()))
+    return out
+
+
+def absolute_re(extra_nouns: list[str] | None = None) -> re.Pattern:
+    nouns = "|".join(sorted({re.escape(n) for n in GENERIC_NOUNS + list(extra_nouns or [])}, key=len, reverse=True))
+    return re.compile(
+        rf"\b(?:all|every|each and every)\s+(?:(?:of\s+)?(?:our|the|these)\s+)?(?:[A-Za-z0-9-]+\s+){{0,2}}(?:{nouns})(?:e?s)?\b"
+        r"|\b(?:always|never|guarantee[sd]?|without exception|fully compatible|completely|100\s?%|no matter (?:what|how)|in every case)\b"
+        rf"|\bany\s+(?:[A-Za-z0-9-]+\s+)?(?:{nouns})(?:e?s)?\b", re.I)
+
+
+ABSOLUTE_RE = absolute_re()
 
 # (UK pattern, US pattern); stems cover the -ise/-ize family, the rest are whole words.
 _ISE = r"(?:authori|organi|optimi|recogni|customi|prioriti|minimi|maximi|standardi|utili|synchroni|visuali|finali|initiali|categori|summari|apologi|capitali|personali|centrali|digiti|moderni|stabili|speciali)"
@@ -244,14 +340,27 @@ def spelling_convention(text: str) -> str:
     return "UK" if uk > us else "US"
 
 
-def style_flags(text: str, reference: str, convention: str) -> list[str]:
-    """Absolute wording not present in the reference text, and spellings off the article's convention."""
-    ref = reference.lower()
-    flags = [f"绝对范围词「{m.group(0)}」" for m in ABSOLUTE_RE.finditer(text) if re.sub(r"\s+", " ", m.group(0).lower()) not in ref]
+def style_flags(text: str, reference: str, convention: str, absolute: re.Pattern | None = None, language: str = "en") -> list[str]:
+    """Absolute wording not present in the reference text, and spellings off the article's convention (English only)."""
+    if not language.lower().startswith("en"):
+        return []
+    ref = re.sub(r"\s+", " ", reference.lower())
+    flags = [f"绝对范围词「{m.group(0)}」" for m in (absolute or ABSOLUTE_RE).finditer(text)
+             if re.sub(r"\s+", " ", m.group(0).lower()) not in ref]
     wrong = [m.group(0) for uk, us in SPELLING_PAIRS for m in re.finditer(uk if convention == "US" else us, text, re.I)]
     if wrong:
         flags.append(f"{'英式' if convention == 'US' else '美式'}拼写「{'、'.join(dict.fromkeys(wrong))}」（原文为{'美式' if convention == 'US' else '英式'}）")
     return list(dict.fromkeys(flags))
+
+
+def term_flags(text: str, reference: str, keywords: list[str]) -> list[str]:
+    """Terms of the original unit that the new text dropped: model numbers, specs, acronyms, product names, keywords.
+    Humanizers often swap technical terms for synonyms (PTFE -> Teflon, DN50 -> 2-inch); this catches it in any industry."""
+    loose = lambda s: norm(s).replace("-", "")
+    low = loose(text)
+    terms = hard_terms(reference) + [k for k in keywords if norm(k) in norm(reference)]
+    lost = [t for t in dict.fromkeys(terms) if loose(t) not in low]
+    return [f"丢了术语/数字「{'、'.join(lost)}」"] if lost else []
 
 
 # ---------------------------------------------------------------- record (10_写作记录)
@@ -269,6 +378,11 @@ def parse_front(text: str) -> dict[str, str]:
             k, v = line.split(":", 1)
             fields[k.strip()] = v.strip().strip('"')
     return fields
+
+
+def parse_list(value: str) -> list[str]:
+    """Front-matter list: '[a, b]' or 'a, b' (quotes optional)."""
+    return [x.strip().strip("'\"") for x in re.split(r"[,，、]", value.strip().strip("[]")) if x.strip().strip("'\"")]
 
 
 def parse_citations(path: Path) -> list[tuple[str, list[str]]]:
@@ -364,6 +478,9 @@ def cmd_prepare(a: argparse.Namespace) -> int:
     work.mkdir(parents=True, exist_ok=True)
 
     convention = spelling_convention(" ".join(u["text"] for u in units))
+    keywords = parse_list(fields.get("keywords", ""))
+    language = fields.get("target_language") or "en"
+    absolute = absolute_re(keyword_nouns(keywords))
     plan_units, decisions, sheet = [], {}, []
     sheet += [f"# 降AI还原工作单：{title}", "",
               f"- 原文：`{original}`", f"- 降AI版：`{humanized}`", f"- 写作记录：`{record}`",
@@ -384,11 +501,13 @@ def cmd_prepare(a: argparse.Namespace) -> int:
         is_locked = u["kind"] == "h1" or (u["kind"] in {"h2", "h3"} and norm(u["text"]) in locked)
         if is_locked and u["kind"] != "h1":
             flags.append("大纲锁定标题，沿用原文")
-        style = [] if is_locked else style_flags(htext, u["text"], convention)
+        if u["media"]:
+            flags.append(f"本段含 {u['media']} 个图片/对象，原样保留")
+        style = [] if is_locked else style_flags(htext, u["text"], convention, absolute, language) + term_flags(htext, u["text"], keywords)
         flags += style
         plan_units.append({"id": u["id"], "kind": u["kind"], "where": u["where"], "section": u["section"],
                            "original": u["text"], "humanized": htext, "humanized_index": idx, "locked": is_locked,
-                           "links": u["links"], "old_cites": [{"quote": q, "ids": ids} for q, ids in cites]})
+                           "links": u["links"], "media": u["media"], "old_cites": [{"quote": q, "ids": ids} for q, ids in cites]})
         if not is_locked and (cites or not idx or u["links"] or style):
             decisions[u["id"]] = {"status": PENDING, "minimal": htext or u["text"], "cites": [], "fixed": False, "note": ""}
         label = {"h1": "H1", "h2": "H2", "h3": "H3", "list": "列表", "cell": u["where"], "para": "段落"}.get(u["kind"], u["kind"])
@@ -409,6 +528,7 @@ def cmd_prepare(a: argparse.Namespace) -> int:
 
     meta = {"original": str(original), "humanized": str(humanized), "record": str(record), "title": title,
             "vault": fields.get("vault", ""), "constraints": fields.get("constraints", ""), "spelling": convention,
+            "keywords": keywords, "language": language, "inventory": docx_inventory(original),
             "created": datetime.now().isoformat(timespec="seconds"), "units": plan_units,
             "humanized_units": hum, "unplaced_old_cites": [{"quote": q, "ids": ids} for q, ids in unplaced]}
     (work / "plan.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -443,7 +563,7 @@ def build_runs(text: str, rpr: str, links: list[dict[str, Any]], link_rpr: dict[
     for s, e, l in spans:
         if s > pos:
             out.append(run(text[pos:s], rpr))
-        out.append(f'<w:hyperlink r:id="{l["rid"]}">{run(text[s:e], link_rpr.get(l["rid"], rpr))}</w:hyperlink>')
+        out.append(f'<w:hyperlink {l["attrs"]}>{run(text[s:e], link_rpr.get(l["attrs"], rpr))}</w:hyperlink>')
         pos = e
     if pos < len(text):
         out.append(run(text[pos:], rpr))
@@ -484,9 +604,12 @@ def version_texts(plan: dict[str, Any], decisions: dict[str, Any]) -> dict[str, 
 
 
 def write_docx(original: Path, units: list[dict[str, Any]], texts: dict[str, str], dest: Path) -> list[str]:
+    """Rewrite only the text of each unit inside the original package: styles, numbering, images (word/media),
+    text boxes, headers/footers, relationships and page setup all come from the original untouched."""
     with zipfile.ZipFile(original) as z:
-        xml = z.read("word/document.xml").decode("utf-8")
+        raw = z.read("word/document.xml").decode("utf-8")
         items = [(i, z.read(i.filename)) for i in z.infolist()]
+    xml, boxes = mask_textboxes(raw)
     problems, cursor, parts = [], 0, []
     for u in units:
         k = xml.find(u["xml"], cursor)
@@ -494,13 +617,15 @@ def write_docx(original: Path, units: list[dict[str, Any]], texts: dict[str, str
             raise SystemExit(f"{u['id']} 在原文 XML 里定位失败，原文文件是否在 prepare 后被改过？")
         runs, missing = build_runs(texts[u["id"]], u["rpr"], u["links"], u["link_rpr"])
         problems += [f"{u['id']} 找不到链接锚文本「{m}」" for m in missing]
+        runs = "".join(u.get("keep_before", [])) + runs + "".join(u.get("keep_after", []))
         parts += [xml[cursor:k], rewrite_paragraph(u["xml"], runs)]
         cursor = k + len(u["xml"])
     parts.append(xml[cursor:])
+    doc = unmask_textboxes("".join(parts), boxes).encode("utf-8")
     tmp = dest.with_suffix(".tmp")
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as out:
         for info, data in items:
-            out.writestr(info, "".join(parts).encode("utf-8") if info.filename == "word/document.xml" else data)
+            out.writestr(info, doc if info.filename == "word/document.xml" else data)
     os.replace(tmp, dest)
     return problems
 
@@ -577,7 +702,8 @@ def cmd_build(a: argparse.Namespace) -> int:
         chk = run_check(scripts, dest, record, cit, work / f"核对提示-{label}.md", work / f"引用追溯-{label}.md", plan["vault"])
         new_ids = {i for _, ids in versions[v]["rows"] for i in ids}
         results[v] = {"docx": str(dest), "problems": problems, "check": chk, "lost_ids": sorted(old_ids - new_ids, key=_idkey),
-                      "words": words(list(versions[v]["texts"].values())), "texts": versions[v]["texts"]}
+                      "words": words(list(versions[v]["texts"].values())), "texts": versions[v]["texts"],
+                      "inventory": docx_inventory(dest)}
     report = quality_report(plan, decisions, results)
     (work / "质量报告.md").write_text(report, encoding="utf-8")
     (work / "修改说明.md").write_text(change_notes(plan, decisions), encoding="utf-8")
@@ -597,7 +723,10 @@ def keep_ratio(plan: dict[str, Any], texts: dict[str, str]) -> float:
 
 
 def quality_report(plan: dict[str, Any], decisions: dict[str, Any], results: dict[str, Any]) -> str:
-    rng = re.search(r"(\d{3,5})\s*[–~-]\s*(\d{3,5})\s*(?:英文)?词", plan.get("constraints", ""))
+    rng = re.search(r"(\d{3,5})\s*[–~-]\s*(\d{3,5})\s*(?:英文)?(?:词|字|words?)", plan.get("constraints", ""), re.I)
+    inv0 = plan.get("inventory") or docx_inventory(Path(plan["original"]))
+    keywords = plan.get("keywords") or []
+    count_kw = lambda texts, k: sum(t.lower().count(k.lower()) for t in texts)
     orig_links = [(u["id"], l) for u in plan["units"] for l in u["links"]]
     lines = [f"# 降AI还原质量报告：{plan['title']}", "",
              f"- 原文 {words([u['original'] for u in plan['units']])} 词；降AI版 {words(plan['humanized_units'])} 词"
@@ -614,6 +743,8 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], results: dic
     locked = [u for u in plan["units"] if u.get("locked") and u["kind"] != "h1"]
     row("大纲 H2/H3 沿用原文", lambda r: mark(all(r["texts"][u["id"]] == u["original"] for u in locked), f"{len(locked)} 个"))
     row("结构（标题/列表/表格沿用原文）", lambda r: mark(True, f"{len(plan['units'])} 个单元"))
+    row("图片/文本框/表格与原文一致", lambda r: mark(all(r["inventory"][k] == inv0[k] for k in ("图片", "媒体文件", "文本框", "表格")),
+                                          "，".join(f"{k} {r['inventory'][k]}/{inv0[k]}" for k in ("图片", "媒体文件", "文本框", "表格"))))
     row("链接锚文本与目标", lambda r: mark(not r["problems"], f"{len(orig_links) - len(r['problems'])}/{len(orig_links)}"))
     row("链接不指向联系页", lambda r: mark(not any("contact" in l["target"].lower() for _, l in orig_links), "是"))
 
@@ -629,18 +760,29 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], results: dic
                                     "、".join([m["text"] for m in r["check"].get("risky") or []] + list(r["check"].get("competitors") or [])) or "无"))
     row("原文知识点保留", lambda r: mark(not r["lost_ids"], ("丢失 " + "、".join(r["lost_ids"])) if r["lost_ids"] else "全部保留"))
     row("词数", lambda r: mark(not rng or int(rng.group(1)) <= r["words"] <= int(rng.group(2)), str(r["words"])))
-    convention = plan.get("spelling") or spelling_convention(" ".join(u["original"] for u in plan["units"]))
+    orig_texts = [u["original"] for u in plan["units"]]
+    if keywords:
+        row("⚠ 关键词出现次数（还原/原文）", lambda r: (lambda pairs: ("⚠ " if any(n < o for _, n, o in pairs) else "✅ ")
+                                                + "；".join(f"{k} {n}/{o}" for k, n, o in pairs))(
+            [(k, count_kw(r["texts"].values(), k), count_kw(orig_texts, k)) for k in keywords]))
+    convention = plan.get("spelling") or spelling_convention(" ".join(orig_texts))
+    absolute = absolute_re(keyword_nouns(keywords))
+    language = plan.get("language") or "en"
     for r in results.values():
         r["style"] = {u["id"]: f for u in plan["units"] if not u.get("locked")
-                      for f in [style_flags(r["texts"][u["id"]], u["original"], convention)] if f}
-    row("⚠ 新增绝对范围词（提醒）", lambda r: (lambda n: ("⚠ " if n else "✅ ") + f"{n} 处")(
-        sum(1 for fs in r["style"].values() for f in fs if f.startswith("绝对"))))
-    row(f"⚠ 拼写混用（原文{'美式' if convention == 'US' else '英式'}，提醒）", lambda r: (lambda n: ("⚠ " if n else "✅ ") + f"{n} 处")(
-        sum(1 for fs in r["style"].values() for f in fs if "拼写" in f)))
+                      for f in [style_flags(r["texts"][u["id"]], u["original"], convention, absolute, language)
+                                + term_flags(r["texts"][u["id"]], u["original"], keywords)] if f}
+
+    def count(prefix: str):
+        return lambda r: (lambda n: ("⚠ " if n else "✅ ") + f"{n} 处")(sum(1 for fs in r["style"].values() for f in fs if prefix in f))
+    row("⚠ 丢失的术语/型号/数字（提醒）", count("丢了术语"))
+    row("⚠ 新增绝对范围词（提醒）", count("绝对范围词"))
+    row(f"⚠ 拼写混用（原文{'美式' if convention == 'US' else '英式'}，提醒）", count("拼写"))
     row("与降AI版文字重合度", lambda r: f"{keep_ratio(plan, r['texts']):.0%}")
     lines += ["", "说明：重合度越高越接近降AI版（AI 率通常越低）；“整句回原文”版本把标记为 fixed 的单元整段换回原文。",
-              "⚠ 两项只提醒不挡交付：绝对范围词指原文该段没有、还原稿里出现的 all models / always / guaranteed 等，"
-              "有资料支撑（如某系列全部型号同一分辨率）可保留，否则改回原文的限定说法；拼写按原文惯例统一。",
+              "⚠ 各项只提醒不挡交付：丢失的术语指原文该段有、还原稿没有的型号/规格/缩写/专有名词/关键词（降AI常把专业术语换成近义词），"
+              "确认是有意删去还是需要补回；绝对范围词指原文该段没有、还原稿里出现的 all models / always / guaranteed 等，"
+              "有资料支撑（如某系列全部型号同一分辨率）可保留，否则改回原文的限定说法；拼写按原文惯例统一；关键词次数少于原文时检查 SEO 是否受影响。",
               "check_article.py 只核对原话在不在、数字和编号对不对；句意是否走样以 decisions.json 的逐条核对为准。", ""]
     for v, label in VERSIONS.items():
         r = results[v]
@@ -705,8 +847,14 @@ def cmd_finalize(a: argparse.Namespace) -> int:
             f"硬事实 {c.get('verified_facts')}/{c.get('total_facts')}（{c.get('coverage_rate')}）；"
             f"原文版引用记录在 `_原文版`" + ("" if Path(archived) == arch else f"，上一版还原记录归档在 `{Path(archived).relative_to(record)}`")
             + f"；过程文件在 `{work.relative_to(record) if work.is_relative_to(record) else work}`。")
-    text = outline.read_text(encoding="utf-8").rstrip("\n")
-    outline.write_text(text + "\n" + note + "\n", encoding="utf-8")
+    lines = outline.read_text(encoding="utf-8").rstrip("\n").splitlines()
+    same = [i for i, l in enumerate(lines) if l.startswith("- 降AI还原（") and f"`{docx}`" in l]
+    if same:
+        lines[same[-1]] = note
+        lines = [l for i, l in enumerate(lines) if i not in same[:-1]]
+    else:
+        lines.append(note)
+    outline.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(json.dumps({"record": str(record), "docx": str(docx), "archived": archived,
                       "citations_ok": len(c.get("rows", [])) - c.get("failed_rows", 0), "citations": len(c.get("rows", [])),
                       "coverage": c.get("coverage_rate"), "missing": [m["text"] for m in chk.get("missing") or []]},
