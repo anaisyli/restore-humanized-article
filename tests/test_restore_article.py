@@ -280,16 +280,19 @@ class RestoreTest(unittest.TestCase):
 
     def test_source_mentions_and_sentence_changes(self) -> None:
         self.assertTrue(ra.source_flags("There is no information in the pack about the packed size."))
-        self.assertTrue(ra.source_flags("These are highlighted within the overseas project checklist."))
-        self.assertTrue(ra.source_flags("As noted in the transport and discharge guidance, this will differ."))
-        self.assertEqual(ra.source_flags("The camp should check the power source before delivery."), [])
-        self.assertEqual(ra.source_flags("Local installation comes with remote guidance as agreed."), [])
-        self.assertIn("on file", ra.source_flags("Although the FAQ section highlights common provision.")[0])
-        for fixed in ("We have nothing on file as yet on the packed size and weight of the K1.",
-                      "As noted in what we have on file, this will differ depending on the order.",
-                      "Although our files highlight common provision, the K1 data that we have on file is unverified.",
-                      "This is listed in our records."):
-            self.assertEqual(ra.source_flags(fixed), [], fixed)
+        self.assertTrue(ra.source_flags("Whilst there is currently information in our knowledge pack relating to the K1."))
+        self.assertTrue(ra.source_flags("The K1 data within our available knowledge pack is flagged."))
+        for named in ("These are highlighted within the overseas project checklist.",
+                      "As noted in the transport and discharge guidance, this will differ.",
+                      "Although the FAQ section highlights common provision.",
+                      "The camp should check the power source before delivery.",
+                      "We have nothing on file as yet on the packed size and weight of the K1.",
+                      "The K1 data we currently have on file is flagged."):
+            self.assertEqual(ra.source_flags(named), [], named)
+        self.assertEqual(ra.repeated_on_file(["a", "b"], ["data on our files", "data that we have on file",
+                                                          "data we currently have on file", "We have nothing on file as yet on it"]), [])
+        self.assertTrue(ra.repeated_on_file(["As noted in the guidance.", "Although the FAQ section highlights it."],
+                                            ["As noted in what we have on file.", "Although what we have on file highlights it."]))
         hum = ("There is no information in the pack about the packed size of the K1. "
                "The base needs to be level, which is something the camp will have to sort out.")
         restored = ("KUNGU has not yet confirmed the packed size of the K1. "

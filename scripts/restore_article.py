@@ -10,6 +10,7 @@ against the knowledge pack the writer used.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import difflib
 import json
 import os
@@ -433,20 +434,29 @@ def heading_flags(text: str, reference: str, keywords: list[str]) -> list[str]:
     return [f"标题丢了大纲关键词「{'、'.join(lost)}」：只在降AI标题里补回关键词，其余保留降AI措辞"] if lost else []
 
 
-# Humanized sentences that talk about the material itself ("There is no information in the pack...").
+# Explicit knowledge-pack mentions only ("within our knowledge pack", "no information in the pack").
+# Named KUNGU documents (transport and discharge guidance, FAQ section, overseas project checklist) are left alone.
 SOURCE_RE = re.compile(
-    r"\b(?:knowledge\s+(?:pack|base)|(?:the|this|our)\s+pack|source\s+(?:material|document)s?|no\s+information"
-    r"|(?:in|within|from|per)\s+the\s+(?:[\w-]+\s+){0,3}(?:pack|checklist|sources?|materials|documents?|records?|guidance)"
-    r"|(?:in|with|within)\s+(?:this|that)\s+(?:guidance|checklist|pack|document)|FAQ\s+section"
-    r"|as\s+(?:noted|stated|detailed|described|highlighted|outlined)\s+in(?!\s+(?:what\s+we|our\b))"
-    r"|not\s+(?:mentioned|specified|stated|listed|covered|given|provided)\s+(?:in|by)\s+the)\b", re.I)
+    r"\b(?:(?:available\s+)?(?:knowledge|material)\s+pack|knowledge\s+base|(?:the|this|our)\s+pack)\b", re.I)
+# First-person replacements for knowledge-pack mentions; each wording should appear at most once.
+ON_FILE_RE = re.compile(
+    r"\b(?:we\s+have\s+nothing\s+on\s+file(?:\s+as\s+yet)?|(?:what|that)\s+we\s+(?:currently\s+)?have\s+on\s+file"
+    r"|we\s+currently\s+have\s+on\s+file|we\s+have\s+on\s+file|on\s+our\s+files|our\s+files|in\s+our\s+records|on\s+file)\b", re.I)
 
 
 def source_flags(text: str) -> list[str]:
     hits = list(dict.fromkeys(m.group(0) for m in SOURCE_RE.finditer(text)))
-    return ([f"提到资料/来源「{'、'.join(hits)}」：只把来源名词短语换成第一人称 on file 说法（如 in our knowledge pack → on our files，"
-             "the FAQ section highlights → our files highlight），其余原样保留；不要改成 KUNGU states/notes 或 the agreement，不要删句"]
+    return ([f"提到资料包「{'、'.join(hits)}」：只把资料包短语换成第一人称 on file 说法，且每处用不同说法（on our files / that we have on file / "
+             "we currently have on file / We have nothing on file as yet），其余原样保留；transport and discharge guidance、FAQ section、"
+             "overseas project checklist 等具名文件原样保留；不要改成 KUNGU states/notes 或 the agreement，不要删句"]
             if hits else [])
+
+
+def repeated_on_file(humanized: list[str], restored: list[str]) -> list[str]:
+    """First-person replacement phrases used more than once in the restored text (and more often than in the humanized)."""
+    count = lambda texts: Counter(re.sub(r"\s+", " ", m.group(0).lower()) for t in texts for m in ON_FILE_RE.finditer(t))
+    before, after = count(humanized), count(restored)
+    return [f"「{k}」×{n}" for k, n in after.items() if n > 1 and n > before.get(k, 0)]
 
 
 def split_sentences(text: str) -> list[str]:
@@ -709,9 +719,9 @@ def cmd_prepare(a: argparse.Namespace) -> int:
               "**编辑铁律**：`minimal` 必须以「降AI」文字为底稿做词/短语级微调（目标正文重合度 ≥ 85%）。"
               "**严禁同义词回滚**（如把降AI的 discharge/hoisting/validated/early 换回原文的 unloading/lifting/confirmed/preliminary，或把降AI句式改回原文祈使句）；"
               "只要未改变事实边界、未改错型号/规格/材质/标准，一字不改保留降AI原文，仅摘句写进 `cites` 并将 `fixed` 设为 `false`。",
-              "**提到资料/来源的降AI句**（如 There is no information in the pack...）不要删句，也不要改成第三人称中性句（KUNGU states/notes、the agreement 会让 AI 率回升）："
-              "只把来源名词短语换成第一人称 on file / our files / what we have on file / in our records，其余（含 we/our 口吻和笨拙语序）一字不改，"
-              "如 There is no information in the pack on ... → We have nothing on file as yet on ...。",
+              "**提到资料包的降AI句**（如 There is no information in the pack...）不要删句，也不要改成第三人称中性句（KUNGU states/notes、the agreement 会让 AI 率回升）："
+              "只把资料包短语换成第一人称 on file 说法，每处换不同说法（on our files / that we have on file / we currently have on file / We have nothing on file as yet），"
+              "其余（含 we/our 口吻和笨拙语序）一字不改；transport and discharge guidance、FAQ section、overseas project checklist 等具名文件原样保留，不要换成 on file。",
               "**补限定条件**必须借用该降AI句里已有的词和结构并进原句，不要另起独立的祈使/模板短句（如 Do not assume ... / Responsibilities will differ ...）。", ""]
     for u, idx in zip(units, pairs):
         htext = " ".join(hum[j] for j in idx)
@@ -1052,7 +1062,9 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], result: dict
     row("⚠ 新增绝对范围词（提醒）", count_label("绝对范围词"))
     sources = {u["id"]: f for u in plan["units"] if not u.get("locked") and u["kind"] not in HEADING_KINDS
                for f in [source_flags(result["texts"][u["id"]])] if f}
-    row("⚠ 正文仍提到资料/来源（提醒）", ("⚠ " if sources else "✅ ") + f"{len(sources)} 处")
+    row("⚠ 正文仍提到资料包（提醒）", ("⚠ " if sources else "✅ ") + f"{len(sources)} 处")
+    repeats = repeated_on_file([u["humanized"] for u in plan["units"]], [result["texts"][u["id"]] for u in plan["units"]])
+    row("⚠ 重复的 on file 替换说法（提醒）", ("⚠ " + "；".join(repeats)) if repeats else "✅ 无")
     sent = {}
     for u in plan["units"]:
         if u.get("locked") or u["kind"] in HEADING_KINDS or not u["humanized"].strip():
@@ -1074,7 +1086,8 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], result: dict
               "⚠ 各项只提醒不挡交付：丢失的术语指原文该段有、还原稿没有的型号/规格/缩写/专有名词/关键词（降AI常把专业术语换成近义词），"
               "确认是有意删去还是需要补回；绝对范围词指原文该段没有、还原稿里出现的 all models / always / guaranteed 等，"
               "有资料支撑（如某系列全部型号同一分辨率）可保留，否则改回原文的限定说法；关键词次数少于原文时检查 SEO 是否受影响。",
-              "整句删掉的降AI句：若是提到资料/来源的句子，应只把来源短语换成第一人称 on file / our files 说法后保留，而不是删掉（删掉笨拙句会让文字变顺、AI 率回升）；"
+              "整句删掉的降AI句：若是提到资料包的句子，应只把资料包短语换成第一人称 on file 说法后保留，而不是删掉（删掉笨拙句会让文字变顺、AI 率回升）；"
+              "同一 on file 说法出现多次会形成新的重复模式（P-007 实测 29.9% vs 14.5%），每处换不同说法，具名文件（guidance/FAQ section/checklist）不要替换；"
               "新增独立短句：限定条件应借降AI句已有的词并入原句，不要另起 Do not assume ... 之类模板句。",
               "check_article.py 只核对原话在不在、数字和编号对不对；句意是否走样以 decisions.json 的逐条核对为准。", ""]
     long_body = [u for u in plan["units"] if not u.get("locked") and len(u["humanized"].split()) >= 12]
