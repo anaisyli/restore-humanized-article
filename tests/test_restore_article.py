@@ -281,7 +281,9 @@ class RestoreTest(unittest.TestCase):
     def test_source_mentions_and_sentence_changes(self) -> None:
         self.assertTrue(ra.source_flags("There is no information in the pack about the packed size."))
         self.assertTrue(ra.source_flags("These are highlighted within the overseas project checklist."))
+        self.assertTrue(ra.source_flags("As noted in the transport and discharge guidance, this will differ."))
         self.assertEqual(ra.source_flags("The camp should check the power source before delivery."), [])
+        self.assertEqual(ra.source_flags("Local installation comes with remote guidance as agreed."), [])
         hum = ("There is no information in the pack about the packed size of the K1. "
                "The base needs to be level, which is something the camp will have to sort out.")
         restored = ("KUNGU has not yet confirmed the packed size of the K1. "

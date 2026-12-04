@@ -436,7 +436,9 @@ def heading_flags(text: str, reference: str, keywords: list[str]) -> list[str]:
 # Humanized sentences that talk about the material itself ("There is no information in the pack...").
 SOURCE_RE = re.compile(
     r"\b(?:knowledge\s+(?:pack|base)|(?:the|this|our)\s+pack|source\s+(?:material|document)s?|no\s+information"
-    r"|(?:in|within|from|per)\s+the\s+(?:[\w-]+\s+){0,3}(?:pack|checklist|sources?|materials|documents?|records?)"
+    r"|(?:in|within|from|per)\s+the\s+(?:[\w-]+\s+){0,3}(?:pack|checklist|sources?|materials|documents?|records?|guidance)"
+    r"|(?:in|with|within)\s+(?:this|that)\s+(?:guidance|checklist|pack|document)|FAQ\s+section"
+    r"|as\s+(?:noted|stated|detailed|described|highlighted|outlined)\s+in"
     r"|not\s+(?:mentioned|specified|stated|listed|covered|given|provided)\s+(?:in|by)\s+the)\b", re.I)
 
 
