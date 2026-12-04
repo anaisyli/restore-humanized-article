@@ -481,6 +481,12 @@ class RestoreTest(unittest.TestCase):
         report = (self.work / "质量报告.md").read_text(encoding="utf-8")
         self.assertIn("降AI保真度（正文，不含锁定标题） | ❌", report)
         self.assertIn(f"过度重写：{ids['Local projection requires the sender and receiver on the same LAN, and 5G Wi-Fi is recommended.']}", report)
+        _, warns = ra.overwritten_units(
+            {"units": [{"id": "U99", "locked": False, "humanized": "word " * 13}]},
+            {"U99": {"fixed": True}},
+            {"U99": "word " * 8 + "changed " * 5},
+        )
+        self.assertTrue(any("U99" in w and "同义词回滚" in w for w in warns))
 
     def test_original_comments_survive_single_and_multi_paragraph(self) -> None:
         p1 = ('<w:p><w:r><w:t xml:space="preserve">Check </w:t></w:r>'

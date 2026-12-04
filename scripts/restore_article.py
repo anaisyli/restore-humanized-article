@@ -657,7 +657,9 @@ def cmd_prepare(a: argparse.Namespace) -> int:
                if format_only else f"- 写作记录：`{record}`"),
               f"- 锁定标题（H1 一律用它）：**{title}**" if title else "- 锁定标题：（未检测到 H1）", "",
               "每个单元给出：原文、对齐到的降AI文字、原文引用的知识点（K/R 原文）。按 SKILL.md 第 3 步在 `decisions.json` 里逐条处理。",
-              "**编辑铁律**：`minimal` 必须以「降AI」文字为底稿做最小词/从句级修改；若降AI事实无误，保留降AI原文不改、仅摘句写进 `cites` 并将 `fixed` 设为 `false`。", ""]
+              "**编辑铁律**：`minimal` 必须以「降AI」文字为底稿做词/短语级微调（目标正文重合度 ≥ 85%）。"
+              "**严禁同义词回滚**（如把降AI的 discharge/hoisting/validated/early 换回原文的 unloading/lifting/confirmed/preliminary，或把降AI句式改回原文祈使句）；"
+              "只要未改变事实边界、未改错型号/规格/材质/标准，一字不改保留降AI原文，仅摘句写进 `cites` 并将 `fixed` 设为 `false`。", ""]
     for u, idx in zip(units, pairs):
         htext = " ".join(hum[j] for j in idx)
         cites = by_unit.get(u["id"], [])
@@ -936,10 +938,10 @@ def overwritten_units(plan: dict[str, Any], decisions: dict[str, Any], texts: di
             continue
         r = difflib.SequenceMatcher(None, u["humanized"].split(), texts[u["id"]].split(), autojunk=False).ratio()
         d = decisions.get(u["id"])
-        if not (d and d.get("fixed")) and r < 0.80:
-            hard_fails.append(f"{u['id']}（非知识修改却重写过度，与降AI重合度仅 {r:.0%}）")
-        elif (d and d.get("fixed")) and r < 0.55:
-            warnings.append(f"{u['id']}（知识修正改动偏大，与降AI重合度 {r:.0%}，建议仅改出错从句）")
+        if not (d and d.get("fixed")) and r < 0.85:
+            hard_fails.append(f"{u['id']}（非知识修改却改写过多，与降AI重合度仅 {r:.0%}）")
+        elif (d and d.get("fixed")) and r < 0.75:
+            warnings.append(f"{u['id']}（知识修正改动偏大，与降AI重合度 {r:.0%}，请检查是否做了同义词回滚或整句重写，建议只改出错词/从句）")
     return hard_fails, warnings
 
 
@@ -1005,7 +1007,7 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], results: dic
         bk = body_keep_ratio(plan, r["texts"])
         if v == "minimal":
             detail = f"{bk:.0%}" + (f"（{len(hard_fails)} 段过度重写）" if hard_fails else "")
-            return mark(bk >= 0.70 and not hard_fails, detail)
+            return mark(bk >= 0.85 and not hard_fails, detail)
         return f"{bk:.0%}（已按 fixed 回原文）"
 
     lines.append("| 降AI保真度（正文，不含锁定标题） | " + " | ".join(fidelity_cell(v, results[v]) for v in VERSIONS) + " |")
@@ -1014,12 +1016,16 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], results: dic
               "确认是有意删去还是需要补回；绝对范围词指原文该段没有、还原稿里出现的 all models / always / guaranteed 等，"
               "有资料支撑（如某系列全部型号同一分辨率）可保留，否则改回原文的限定说法；关键词次数少于原文时检查 SEO 是否受影响。",
               "check_article.py 只核对原话在不在、数字和编号对不对；句意是否走样以 decisions.json 的逐条核对为准。", ""]
+    long_body = [u for u in plan["units"] if not u.get("locked") and len(u["humanized"].split()) >= 12]
+    fixed_long = sum(1 for u in long_body if (decisions.get(u["id"]) or {}).get("fixed"))
     for v, label in VERSIONS.items():
         r = results[v]
         lines += [f"## {label}", "", f"- 文件：`{r['docx']}`", f"- 引用表：`引用表-{label}.md`；核对提示：`核对提示-{label}.md`；引用追溯：`引用追溯-{label}.md`"]
         lines += [f"- ❌ {p}" for p in r["problems"]]
         if v == "minimal":
             lines += [f"- ❌ 过度重写：{item}" for item in hard_fails]
+            if len(long_body) >= 4 and fixed_long / len(long_body) > 0.50:
+                lines.append(f"- ⚠ 标记 fixed=true 的正文段偏多（{fixed_long}/{len(long_body)} 段），请复查是否把无实质事实偏差的同义改写也改回了原文措辞。")
             lines += [f"- ⚠ 改动偏大：{item}" for item in warnings]
         unc = (r["check"].get("citations") or {}).get("uncovered") or []
         if unc:
