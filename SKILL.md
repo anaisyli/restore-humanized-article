@@ -1,6 +1,6 @@
 ---
 name: restore-humanized-article
-description: 降AI（Phrasly、CleverHumanizer 等改写工具）之后的文章还原与知识复核，适用于任何行业的文章。把降AI后的 DOCX/文本套回写作 Skill 原文 DOCX 的结构（H1/H2/H3、列表、表格、图片、FAQ、加粗关键词链接），用当时的 10_写作记录（资料包 K#/R#、原引用表）逐条找回被改错、说过头或丢失限定条件的知识点，只输出保留降AI语气的最小改动版 DOCX 与质量报告，用户确认后把该版设为本篇正式写作记录（原文版归档）并更新文章台账。用户说降AI后/humanized/Phrasly/CleverHumanizer 改写后要恢复知识库引用、恢复结构或链接、重做引用表、检查降AI有没有改坏事实时使用。不用于写新文章（用写作 Skill）、建库（用 compile-enterprise-knowledge）或独立 Faithfulness 审核（用 deepeval-article-audit）。
+description: 降AI（Phrasly、CleverHumanizer 等改写工具）之后的文章还原与知识复核，适用于任何行业的文章。把降AI后的 DOCX/文本套回写作 Skill 原文 DOCX 的结构（H1/H2/H3、列表、表格、图片、FAQ、加粗关键词链接），用当时的 10_写作记录（资料包 K#/R#、原引用表）逐条找回被改错、说过头或丢失限定条件的知识点，只输出保留降AI语气的最小改动版 DOCX 与质量报告；质量闸门通过后直接定稿收尾，将该版设为本篇正式写作记录（原文版永久归档到 `_原文版/`）并更新文章台账（除非用户明确要求“先不定稿”或使用 `--format-only`）。用户说降AI后/humanized/Phrasly/CleverHumanizer 改写后要恢复知识库引用、恢复结构或链接、重做引用表、检查降AI有没有改坏事实时使用。不用于写新文章（用写作 Skill）、建库（用 compile-enterprise-knowledge）或独立 Faithfulness 审核（用 deepeval-article-audit）。
 ---
 
 # 降AI文章还原与知识复核
@@ -94,23 +94,21 @@ python scripts/restore_article.py build --work "<写作记录>/降AI还原/<降A
 
 有 ❌ 就回到第 3 步改 `decisions.json` 再 build，直到除词数外全部通过；词数超出或丢失编号确属有意（如降AI删掉的冗余句），在汇报里说明。
 
-### 5. 交用户测 AI 率并确认交付
+### 5. finalize：默认直接定稿收尾（设为正式写作记录）
 
-把还原稿 DOCX 路径、质量报告要点、`修改说明.md` 交给用户，请用户测 ZeroGPT/AI 率并确认定稿。用户若在 Word 里又手改了，finalize 时用 `--docx` 指向最终文件（脚本会按最终文件重新核对，原话对不上的会在核对提示里列出，需相应改 `引用表.md`）。
-
-### 6. finalize：设为正式写作记录
+`build` 质量闸门通过后，**不要停下来等用户第二次口令确认**，直接在同一轮执行 `finalize`（仅当用户明确要求“先不要定稿 / 先不定稿”，或本次走 `--format-only` 纯格式还原时跳过此步）：
 
 ```bash
 python scripts/restore_article.py finalize --work "<过程目录>"
 ```
 
-- 第一次：把记录目录里原文版的 `引用表.md / 引用追溯.md / 核对提示.md` 归档到 `_原文版/`；以后再 finalize，把当前版归档到 `_历史/<时间>/`，`_原文版/` 永远保留原文版。
+- 第一次：把记录目录里原文版的 `引用表.md / 引用追溯.md / 核对提示.md` 归档到 `_原文版/`；以后再 finalize（如交付前在 Word 里又手改过，按 `finalize --work "<过程目录>" --docx "<最终.docx>"` 重新收尾），把当前版归档到 `_历史/<时间>/`，`_原文版/` 永远保留原文版。
 - 用还原版的 `引用表.md` 覆盖记录目录的 `引用表.md`，对最终 DOCX 重跑 `check_article.py --task 大纲.md`，更新 `引用追溯.md`、`核对提示.md` 和 `00_文章台账.md` 的覆盖率。
 - 在 `大纲.md ## 交付记录` 追加一行：交付稿路径、降AI来源、引用通过数与覆盖率、归档位置（同一交付稿再次 finalize 时替换那一行，不重复追加）。
 
-### 7. 汇报
+### 6. 汇报
 
-告诉用户：交付稿路径；修正了哪些知识点（按 K#/R# 简述）；质量闸门结果；仍需人工确认的事项（如全文加粗以外的手工排版、词数、丢失但有意删去的编号）。要正式记入文章支撑（manage-article-knowledge）时，建议另用 deepeval-article-audit 做独立语义审核——`check_article.py` 只核原话在不在、数字和编号对不对。
+告诉用户：交付稿路径；修正了哪些知识点（按 K#/R# 简述）；质量闸门结果；已完成定稿收尾（`00_文章台账.md` 覆盖率及 `_原文版/` 归档状态；若后续在 Word 里手改过可用最终 DOCX 重跑收尾）；仍需人工确认的事项（如全文加粗以外的手工排版、词数、丢失但有意删去的编号）。要正式记入文章支撑（manage-article-knowledge）时，建议另用 deepeval-article-audit 做独立语义审核——`check_article.py` 只核原话在不在、数字和编号对不对。
 
 ## 常见情况
 
