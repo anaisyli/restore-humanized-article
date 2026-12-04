@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Restore a humanized (Phrasly etc.) article onto its original DOCX skeleton and re-check it against the
-knowledge pack the writer used.
+"""Restore a humanized (Phrasly, CleverHumanizer, etc.) article onto its original DOCX skeleton and re-check it
+against the knowledge pack the writer used.
 
   prepare   align original and humanized units, write the worksheet and decisions.json
-  build     write two DOCX versions (最小改动 / 整句回原文), their 引用表, check them, write 质量报告.md
-  finalize  make the chosen version the article's official 10_写作记录 (原文版 archived) and update the ledger
+  build     write the restored DOCX (<name>-还原.docx), its 引用表, check it, write 质量报告.md
+  finalize  make the restored version the article's official 10_写作记录 (原文版 archived) and update the ledger
 """
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ from typing import Any
 from urllib.parse import unquote
 from xml.sax.saxutils import escape
 
-VERSIONS = {"minimal": "最小改动", "revert": "整句回原文"}
 RECORD_FILES = ["引用表.md", "引用追溯.md", "核对提示.md"]
 PENDING = "待处理"
 DONE = "已核对"
@@ -756,29 +755,22 @@ def rewrite_paragraph(p: str, new_runs: str) -> str:
     return head + (ppr.group(0) if ppr else "") + new_runs + "</w:p>"
 
 
-def version_texts(plan: dict[str, Any], decisions: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    out = {}
-    for v in VERSIONS:
-        texts, rows = {}, []
-        for u in plan["units"]:
-            d = decisions.get(u["id"])
-            if u["kind"] == "h1":
-                texts[u["id"]] = plan["title"]
-            elif u.get("locked"):
-                texts[u["id"]] = u["original"]
-            elif v == "revert" and d and d.get("fixed"):
-                texts[u["id"]] = u["original"]
-                rows += [(c["quote"], c["ids"]) for c in u["old_cites"]]
-                continue
-            elif d:
-                texts[u["id"]] = d.get("minimal") or u["humanized"] or u["original"]
-            else:
-                texts[u["id"]] = u["humanized"] or u["original"]
-            if d:
-                rows += [(c[0], [x.strip() for x in re.split(r"[,，、\s]+", c[1]) if x.strip()]) if isinstance(c, list)
-                         else (c["quote"], c["ids"]) for c in d.get("cites") or []]
-        out[v] = {"texts": texts, "rows": rows}
-    return out
+def restored_texts(plan: dict[str, Any], decisions: dict[str, Any]) -> dict[str, Any]:
+    texts, rows = {}, []
+    for u in plan["units"]:
+        d = decisions.get(u["id"])
+        if u["kind"] == "h1":
+            texts[u["id"]] = plan["title"]
+        elif u.get("locked"):
+            texts[u["id"]] = u["original"]
+        elif d:
+            texts[u["id"]] = d.get("minimal") or u["humanized"] or u["original"]
+        else:
+            texts[u["id"]] = u["humanized"] or u["original"]
+        if d:
+            rows += [(c[0], [x.strip() for x in re.split(r"[,，、\s]+", c[1]) if x.strip()]) if isinstance(c, list)
+                     else (c["quote"], c["ids"]) for c in d.get("cites") or []]
+    return {"texts": texts, "rows": rows}
 
 
 def write_docx(original: Path, units: list[dict[str, Any]], texts: dict[str, str], dest: Path,
@@ -874,12 +866,12 @@ def cmd_build(a: argparse.Namespace) -> int:
         raise SystemExit("原文 DOCX 的结构和 prepare 时不一致，请重新 prepare。")
     out_dir = clean_raw_path(a.out_dir) if a.out_dir else humanized.parent
     out_dir.mkdir(parents=True, exist_ok=True)
-    versions = version_texts(plan, decisions)
+    restored = restored_texts(plan, decisions)
     anchor_overrides = {k: d["anchor_overrides"] for k, d in decisions.items() if d.get("anchor_overrides")}
 
     if plan.get("format_only"):
         dest = out_dir / f"{humanized.stem}-格式还原.docx"
-        texts = versions["minimal"]["texts"]
+        texts = restored["texts"]
         problems = write_docx(original, list(units.values()), texts, dest, anchor_overrides=anchor_overrides)
         result = {"docx": str(dest), "problems": problems, "words": words(list(texts.values())),
                   "texts": texts, "inventory": docx_inventory(dest)}
@@ -892,18 +884,16 @@ def cmd_build(a: argparse.Namespace) -> int:
     record = Path(plan["record"])
     scripts = compile_scripts(a)
     old_ids = {i for u in plan["units"] for c in u["old_cites"] for i in c["ids"]} | {i for c in plan["unplaced_old_cites"] for i in c["ids"]}
-    results = {}
-    for v, label in VERSIONS.items():
-        dest = out_dir / f"{humanized.stem}-还原-{label}.docx"
-        problems = write_docx(original, list(units.values()), versions[v]["texts"], dest, anchor_overrides=anchor_overrides)
-        cit = work / f"引用表-{label}.md"
-        cit.write_text(citation_table(versions[v]["rows"]), encoding="utf-8")
-        chk = run_check(scripts, dest, record, cit, work / f"核对提示-{label}.md", work / f"引用追溯-{label}.md", plan["vault"])
-        new_ids = {i for _, ids in versions[v]["rows"] for i in ids}
-        results[v] = {"docx": str(dest), "problems": problems, "check": chk, "lost_ids": sorted(old_ids - new_ids, key=_idkey),
-                      "words": words(list(versions[v]["texts"].values())), "texts": versions[v]["texts"],
-                      "inventory": docx_inventory(dest)}
-    report = quality_report(plan, decisions, results)
+    dest = out_dir / f"{humanized.stem}-还原.docx"
+    problems = write_docx(original, list(units.values()), restored["texts"], dest, anchor_overrides=anchor_overrides)
+    cit = work / "引用表.md"
+    cit.write_text(citation_table(restored["rows"]), encoding="utf-8")
+    chk = run_check(scripts, dest, record, cit, work / "核对提示.md", work / "引用追溯.md", plan["vault"])
+    new_ids = {i for _, ids in restored["rows"] for i in ids}
+    result = {"docx": str(dest), "problems": problems, "check": chk, "lost_ids": sorted(old_ids - new_ids, key=_idkey),
+              "words": words(list(restored["texts"].values())), "texts": restored["texts"],
+              "inventory": docx_inventory(dest)}
+    report = quality_report(plan, decisions, result)
     (work / "质量报告.md").write_text(report, encoding="utf-8")
     (work / "修改说明.md").write_text(change_notes(plan, decisions), encoding="utf-8")
     print(report)
@@ -945,7 +935,7 @@ def overwritten_units(plan: dict[str, Any], decisions: dict[str, Any], texts: di
     return hard_fails, warnings
 
 
-def quality_report(plan: dict[str, Any], decisions: dict[str, Any], results: dict[str, Any]) -> str:
+def quality_report(plan: dict[str, Any], decisions: dict[str, Any], result: dict[str, Any]) -> str:
     rng = re.search(r"(\d{3,5})\s*[–~-]\s*(\d{3,5})\s*(?:英文)?(?:词|字|words?)", plan.get("constraints", ""), re.I)
     inv0 = plan.get("inventory") or docx_inventory(Path(plan["original"]))
     keywords = plan.get("keywords") or []
@@ -955,83 +945,74 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], results: dic
              f"- 原文 {words([u['original'] for u in plan['units']])} 词；降AI版 {words(plan['humanized_units'])} 词"
              + (f"；要求 {rng.group(1)}–{rng.group(2)} 词" if rng else ""),
              f"- 原文链接 {len(orig_links)} 个：" + "；".join(f"{l['anchor']} → {l['target']}" for _, l in orig_links), ""]
-    lines += ["| 检查项 | " + " | ".join(VERSIONS.values()) + " |", "| --- |" + " --- |" * len(VERSIONS)]
+    lines += ["| 检查项 | 结果 |", "| --- | --- |"]
 
-    def row(name: str, fn) -> None:
-        lines.append(f"| {name} | " + " | ".join(fn(results[v]) for v in VERSIONS) + " |")
+    def row(name: str, val: str) -> None:
+        lines.append(f"| {name} | {val} |")
 
     def mark(ok: bool, text: str) -> str:
         return ("✅ " if ok else "❌ ") + text
-    row("H1 = 锁定标题", lambda r: mark(r["texts"][plan["units"][0]["id"]] == plan["title"] if plan["units"] and plan["units"][0]["kind"] == "h1" else False, plan["title"]))
-    locked = [u for u in plan["units"] if u.get("locked") and u["kind"] != "h1"]
-    row("大纲 H2/H3 沿用原文", lambda r: mark(all(r["texts"][u["id"]] == u["original"] for u in locked), f"{len(locked)} 个"))
-    row("结构（标题/列表/表格沿用原文）", lambda r: mark(True, f"{len(plan['units'])} 个单元"))
-    row("图片/文本框/表格/批注与原文一致", lambda r: mark(all(r["inventory"].get(k, 0) == inv0.get(k, 0) for k in ("图片", "媒体文件", "文本框", "表格", "批注")),
-                                             "，".join(f"{k} {r['inventory'].get(k, 0)}/{inv0.get(k, 0)}" for k in ("图片", "媒体文件", "文本框", "表格", "批注"))))
-    row("链接锚文本与目标", lambda r: mark(not r["problems"], f"{len(orig_links) - len(r['problems'])}/{len(orig_links)}"))
-    row("链接不指向联系页", lambda r: mark(not any("contact" in l["target"].lower() for _, l in orig_links), "是"))
 
-    def cit(r):
-        c = r["check"].get("citations") or {}
-        n = len(c.get("rows", []))
-        return mark(n > 0 and not c.get("failed_rows"), f"{n - c.get('failed_rows', 0)}/{n}")
-    row("引用表通过", cit)
-    row("硬事实覆盖", lambda r: (lambda c: mark(c.get("verified_facts") == c.get("total_facts"),
-                                         f"{c.get('verified_facts')}/{c.get('total_facts')}（{c.get('coverage_rate')}）"))(r["check"].get("citations") or {}))
-    row("资料包里没有的说法", lambda r: mark(not r["check"].get("missing"), "、".join(m["text"] for m in r["check"].get("missing") or []) or "无"))
-    row("口径避坑/竞品", lambda r: mark(not (r["check"].get("risky") or r["check"].get("competitors")),
-                                    "、".join([m["text"] for m in r["check"].get("risky") or []] + list(r["check"].get("competitors") or [])) or "无"))
-    row("原文知识点保留", lambda r: mark(not r["lost_ids"], ("丢失 " + "、".join(r["lost_ids"])) if r["lost_ids"] else "全部保留"))
-    row("词数", lambda r: mark(not rng or int(rng.group(1)) <= r["words"] <= int(rng.group(2)), str(r["words"])))
+    row("H1 = 锁定标题", mark(result["texts"][plan["units"][0]["id"]] == plan["title"] if plan["units"] and plan["units"][0]["kind"] == "h1" else False, plan["title"]))
+    locked = [u for u in plan["units"] if u.get("locked") and u["kind"] != "h1"]
+    row("大纲 H2/H3 沿用原文", mark(all(result["texts"][u["id"]] == u["original"] for u in locked), f"{len(locked)} 个"))
+    row("结构（标题/列表/表格沿用原文）", mark(True, f"{len(plan['units'])} 个单元"))
+    row("图片/文本框/表格/批注与原文一致", mark(all(result["inventory"].get(k, 0) == inv0.get(k, 0) for k in ("图片", "媒体文件", "文本框", "表格", "批注")),
+                                             "，".join(f"{k} {result['inventory'].get(k, 0)}/{inv0.get(k, 0)}" for k in ("图片", "媒体文件", "文本框", "表格", "批注"))))
+    row("链接锚文本与目标", mark(not result["problems"], f"{len(orig_links) - len(result['problems'])}/{len(orig_links)}"))
+    row("链接不指向联系页", mark(not any("contact" in l["target"].lower() for _, l in orig_links), "是"))
+
+    c = result["check"].get("citations") or {}
+    n = len(c.get("rows", []))
+    row("引用表通过", mark(n > 0 and not c.get("failed_rows"), f"{n - c.get('failed_rows', 0)}/{n}"))
+    row("硬事实覆盖", mark(c.get("verified_facts") == c.get("total_facts"),
+                         f"{c.get('verified_facts')}/{c.get('total_facts')}（{c.get('coverage_rate')}）"))
+    row("资料包里没有的说法", mark(not result["check"].get("missing"), "、".join(m["text"] for m in result["check"].get("missing") or []) or "无"))
+    row("口径避坑/竞品", mark(not (result["check"].get("risky") or result["check"].get("competitors")),
+                               "、".join([m["text"] for m in result["check"].get("risky") or []] + list(result["check"].get("competitors") or [])) or "无"))
+    row("原文知识点保留", mark(not result["lost_ids"], ("丢失 " + "、".join(result["lost_ids"])) if result["lost_ids"] else "全部保留"))
+    row("词数", mark(not rng or int(rng.group(1)) <= result["words"] <= int(rng.group(2)), str(result["words"])))
     orig_texts = [u["original"] for u in plan["units"]]
     if keywords:
-        row("⚠ 关键词出现次数（还原/原文）", lambda r: (lambda pairs: ("⚠ " if any(n < o for _, n, o in pairs) else "✅ ")
-                                                + "；".join(f"{k} {n}/{o}" for k, n, o in pairs))(
-            [(k, count_kw(r["texts"].values(), k), count_kw(orig_texts, k)) for k in keywords]))
+        pairs = [(k, count_kw(result["texts"].values(), k), count_kw(orig_texts, k)) for k in keywords]
+        row("⚠ 关键词出现次数（还原/原文）", ("⚠ " if any(cnt < o for _, cnt, o in pairs) else "✅ ") + "；".join(f"{k} {cnt}/{o}" for k, cnt, o in pairs))
     convention = plan.get("spelling") or spelling_convention(" ".join(orig_texts))
     absolute = absolute_re(keyword_nouns(keywords))
     language = plan.get("language") or "en"
-    for r in results.values():
-        r["style"] = {u["id"]: f for u in plan["units"] if not u.get("locked")
-                      for f in [style_flags(r["texts"][u["id"]], u["original"], convention, absolute, language)
-                                + term_flags(r["texts"][u["id"]], u["original"], keywords)] if f}
+    result["style"] = {u["id"]: f for u in plan["units"] if not u.get("locked")
+                       for f in [style_flags(result["texts"][u["id"]], u["original"], convention, absolute, language)
+                                 + term_flags(result["texts"][u["id"]], u["original"], keywords)] if f}
 
-    def count(prefix: str):
-        return lambda r: (lambda n: ("⚠ " if n else "✅ ") + f"{n} 处")(sum(1 for fs in r["style"].values() for f in fs if prefix in f))
-    row("⚠ 丢失的术语/型号/数字（提醒）", count("丢了术语"))
-    row("⚠ 新增绝对范围词（提醒）", count("绝对范围词"))
-    row("与降AI版文字重合度", lambda r: f"{keep_ratio(plan, r['texts']):.0%}")
-    hard_fails, warnings = overwritten_units(plan, decisions, results["minimal"]["texts"])
+    def count_label(prefix: str) -> str:
+        cnt = sum(1 for fs in result["style"].values() for f in fs if prefix in f)
+        return ("⚠ " if cnt else "✅ ") + f"{cnt} 处"
 
-    def fidelity_cell(v: str, r: dict[str, Any]) -> str:
-        bk = body_keep_ratio(plan, r["texts"])
-        if v == "minimal":
-            detail = f"{bk:.0%}" + (f"（{len(hard_fails)} 段过度重写）" if hard_fails else "")
-            return mark(bk >= 0.85 and not hard_fails, detail)
-        return f"{bk:.0%}（已按 fixed 回原文）"
+    row("⚠ 丢失的术语/型号/数字（提醒）", count_label("丢了术语"))
+    row("⚠ 新增绝对范围词（提醒）", count_label("绝对范围词"))
+    row("与降AI版文字重合度", f"{keep_ratio(plan, result['texts']):.0%}")
+    hard_fails, warnings = overwritten_units(plan, decisions, result["texts"])
+    bk = body_keep_ratio(plan, result["texts"])
+    detail = f"{bk:.0%}" + (f"（{len(hard_fails)} 段过度重写）" if hard_fails else "")
+    row("降AI保真度（正文，不含锁定标题）", mark(bk >= 0.85 and not hard_fails, detail))
 
-    lines.append("| 降AI保真度（正文，不含锁定标题） | " + " | ".join(fidelity_cell(v, results[v]) for v in VERSIONS) + " |")
-    lines += ["", "说明：重合度越高越接近降AI版（AI 率通常越低）；“整句回原文”版本把标记为 fixed 的单元整段换回原文。",
+    lines += ["", "说明：重合度越高越接近降AI版（AI 率通常越低）。",
               "⚠ 各项只提醒不挡交付：丢失的术语指原文该段有、还原稿没有的型号/规格/缩写/专有名词/关键词（降AI常把专业术语换成近义词），"
               "确认是有意删去还是需要补回；绝对范围词指原文该段没有、还原稿里出现的 all models / always / guaranteed 等，"
               "有资料支撑（如某系列全部型号同一分辨率）可保留，否则改回原文的限定说法；关键词次数少于原文时检查 SEO 是否受影响。",
               "check_article.py 只核对原话在不在、数字和编号对不对；句意是否走样以 decisions.json 的逐条核对为准。", ""]
     long_body = [u for u in plan["units"] if not u.get("locked") and len(u["humanized"].split()) >= 12]
     fixed_long = sum(1 for u in long_body if (decisions.get(u["id"]) or {}).get("fixed"))
-    for v, label in VERSIONS.items():
-        r = results[v]
-        lines += [f"## {label}", "", f"- 文件：`{r['docx']}`", f"- 引用表：`引用表-{label}.md`；核对提示：`核对提示-{label}.md`；引用追溯：`引用追溯-{label}.md`"]
-        lines += [f"- ❌ {p}" for p in r["problems"]]
-        if v == "minimal":
-            lines += [f"- ❌ 过度重写：{item}" for item in hard_fails]
-            if len(long_body) >= 4 and fixed_long / len(long_body) > 0.50:
-                lines.append(f"- ⚠ 标记 fixed=true 的正文段偏多（{fixed_long}/{len(long_body)} 段），请复查是否把无实质事实偏差的同义改写也改回了原文措辞。")
-            lines += [f"- ⚠ 改动偏大：{item}" for item in warnings]
-        unc = (r["check"].get("citations") or {}).get("uncovered") or []
-        if unc:
-            lines.append("- 未标引用的硬事实：" + "、".join(x["text"] for x in unc))
-        lines += [f"- ⚠ {uid}：{'；'.join(fs)}" for uid, fs in r["style"].items()]
-        lines.append("")
+    lines += ["## 交付与检查明细", "", f"- 文件：`{result['docx']}`", "- 引用表：`引用表.md`；核对提示：`核对提示.md`；引用追溯：`引用追溯.md`"]
+    lines += [f"- ❌ {p}" for p in result["problems"]]
+    lines += [f"- ❌ 过度重写：{item}" for item in hard_fails]
+    if len(long_body) >= 4 and fixed_long / len(long_body) > 0.50:
+        lines.append(f"- ⚠ 标记 fixed=true 的正文段偏多（{fixed_long}/{len(long_body)} 段），请复查是否把无实质事实偏差的同义改写也改回了原文措辞。")
+    lines += [f"- ⚠ 改动偏大：{item}" for item in warnings]
+    unc = c.get("uncovered") or []
+    if unc:
+        lines.append("- 未标引用的硬事实：" + "、".join(x["text"] for x in unc))
+    lines += [f"- ⚠ {uid}：{'；'.join(fs)}" for uid, fs in result["style"].items()]
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -1102,7 +1083,7 @@ def change_notes(plan: dict[str, Any], decisions: dict[str, Any]) -> str:
                else (d.get("minimal") if d else None) or u["humanized"] or u["original"])
         if new.strip() == u["humanized"].strip():
             continue
-        tag = "（知识修正，整句回原文版用原文）" if d and d.get("fixed") else ""
+        tag = "（知识修正）" if d and d.get("fixed") else ""
         lines += [f"## {u['id']}{tag}", "", f"- 降AI：{u['humanized'] or '（无）'}", f"- 还原：{new}"]
         if d and d.get("note"):
             lines.append(f"- 理由：{d['note']}")
@@ -1117,10 +1098,10 @@ def cmd_finalize(a: argparse.Namespace) -> int:
     plan = json.loads((work / "plan.json").read_text(encoding="utf-8"))
     if plan.get("format_only"):
         raise SystemExit("纯格式还原模式（--format-only）没有关联 10_写作记录，不能执行 finalize。")
-    record, label = Path(plan["record"]), VERSIONS[a.version]
+    record = Path(plan["record"])
     humanized = Path(plan["humanized"])
-    docx = clean_raw_path(a.docx) if a.docx else (clean_raw_path(a.out_dir) if a.out_dir else humanized.parent) / f"{humanized.stem}-还原-{label}.docx"
-    src_cit = work / f"引用表-{label}.md"
+    docx = clean_raw_path(a.docx) if a.docx else (clean_raw_path(a.out_dir) if a.out_dir else humanized.parent) / f"{humanized.stem}-还原.docx"
+    src_cit = work / "引用表.md"
     if not docx.is_file() or not src_cit.is_file():
         raise SystemExit(f"没找到 {docx} 或 {src_cit}，先运行 build。")
     arch = record / "_原文版"
@@ -1147,7 +1128,7 @@ def cmd_finalize(a: argparse.Namespace) -> int:
                     plan["vault"], task=record / "大纲.md")
     c = chk.get("citations") or {}
     outline = record / "大纲.md"
-    note = (f"- 降AI还原（{datetime.now():%Y-%m-%d}）：交付稿 `{docx}`（{label}版），基于降AI稿 `{humanized.name}`；"
+    note = (f"- 降AI还原（{datetime.now():%Y-%m-%d}）：交付稿 `{docx}`，基于降AI稿 `{humanized.name}`；"
             f"引用表 {len(c.get('rows', [])) - c.get('failed_rows', 0)}/{len(c.get('rows', []))} 条通过，"
             f"硬事实 {c.get('verified_facts')}/{c.get('total_facts')}（{c.get('coverage_rate')}）；"
             f"原文版引用记录在 `_原文版`" + ("" if Path(archived) == arch else f"，上一版还原记录归档在 `{Path(archived).relative_to(record)}`")
@@ -1189,7 +1170,7 @@ def main() -> int:
         sp.add_argument("--out-dir", help="还原版 DOCX 输出目录，默认与降AI版同目录")
         sp.add_argument("--compile-scripts", help="compile-enterprise-knowledge/scripts 目录")
         if name == "finalize":
-            sp.add_argument("--version", required=True, choices=list(VERSIONS))
+            sp.add_argument("--version", default="minimal", help="兼容保留参数，可不填")
             sp.add_argument("--docx", help="最终交付的 DOCX（人工在 Word 里又改过时指定）")
     a = p.parse_args()
     return {"prepare": cmd_prepare, "build": cmd_build, "finalize": cmd_finalize}[a.cmd](a)

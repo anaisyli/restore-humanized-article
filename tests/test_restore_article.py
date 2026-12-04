@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -287,32 +288,37 @@ class RestoreTest(unittest.TestCase):
         report = (self.work / "质量报告.md").read_text(encoding="utf-8")
         self.assertNotIn("❌", report)
 
-        for label, expect in [("最小改动", "preferably over 5G Wi-Fi"), ("整句回原文", "5G Wi-Fi is recommended")]:
-            out = self.deliver / f"humanized-还原-{label}.docx"
-            xml, rels, _ = ra.read_docx(out)
-            self.assertIn("Widget Panels for Meeting Rooms", xml)
-            self.assertIn('<w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t xml:space="preserve">Network Planning', xml)
-            self.assertIn('<w:t xml:space="preserve">FAQ</w:t>', xml)
-            self.assertNotIn("Common questions", xml)
-            self.assertIn("Is any preparation needed?", xml)
-            self.assertIn('<w:hyperlink r:id="rId9">', xml)
-            self.assertEqual(rels["rId9"], LINK)
-            self.assertEqual(xml.count("<w:tbl>"), 1)
-            self.assertIn(expect, xml)
-            self.assertNotIn("5GHz", xml)
+        out = self.deliver / "humanized-还原.docx"
+        self.assertTrue(out.is_file())
+        self.assertFalse((self.deliver / "humanized-还原-整句回原文.docx").exists())
+        xml, rels, _ = ra.read_docx(out)
+        self.assertIn("Widget Panels for Meeting Rooms", xml)
+        self.assertIn('<w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t xml:space="preserve">Network Planning', xml)
+        self.assertIn('<w:t xml:space="preserve">FAQ</w:t>', xml)
+        self.assertNotIn("Common questions", xml)
+        self.assertIn("Is any preparation needed?", xml)
+        self.assertIn('<w:hyperlink r:id="rId9">', xml)
+        self.assertEqual(rels["rId9"], LINK)
+        self.assertEqual(xml.count("<w:tbl>"), 1)
+        self.assertIn("preferably over 5G Wi-Fi", xml)
+        self.assertNotIn("5GHz", xml)
 
-        res = run("finalize", "--work", str(self.work), "--version", "minimal")
+        res = run("finalize", "--work", str(self.work))
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual((self.record / "_原文版" / "引用表.md").read_text(encoding="utf-8"), OLD_CITES)
         self.assertIn("preferably over 5G Wi-Fi", (self.record / "引用表.md").read_text(encoding="utf-8"))
         self.assertIn("通过", (self.record / "引用追溯.md").read_text(encoding="utf-8"))
-        self.assertIn("降AI还原", (self.record / "大纲.md").read_text(encoding="utf-8"))
+        self.assertEqual((self.record / "大纲.md").read_text(encoding="utf-8").count("降AI还原（"), 1)
 
-        res = run("finalize", "--work", str(self.work), "--version", "revert")
+        res = run("finalize", "--work", str(self.work))
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual((self.record / "_原文版" / "引用表.md").read_text(encoding="utf-8"), OLD_CITES)
         self.assertEqual(len(list((self.record / "_历史").iterdir())), 1)
-        res = run("finalize", "--work", str(self.work), "--version", "revert")
+        self.assertEqual((self.record / "大纲.md").read_text(encoding="utf-8").count("降AI还原（"), 1)
+
+        edited = self.deliver / "humanized-手改终稿.docx"
+        shutil.copy2(out, edited)
+        res = run("finalize", "--work", str(self.work), "--docx", str(edited))
         self.assertEqual(res.returncode, 0, res.stderr)
         outline = (self.record / "大纲.md").read_text(encoding="utf-8")
         self.assertEqual(outline.count("降AI还原（"), 2)
@@ -453,7 +459,7 @@ class RestoreTest(unittest.TestCase):
         self.assertIn("未做知识库资料包复核", report)
         self.assertNotIn("❌", report)
 
-        res_f = run("finalize", "--work", str(work_fo), "--version", "minimal")
+        res_f = run("finalize", "--work", str(work_fo))
         self.assertNotEqual(res_f.returncode, 0)
         self.assertIn("format-only", res_f.stderr)
 
