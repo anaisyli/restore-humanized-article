@@ -19,7 +19,7 @@ description: 降AI（Phrasly、CleverHumanizer 等改写工具）之后的文章
 - 只处理用户给的这一篇：原文 DOCX、降AI DOCX、对应的写作记录。不读别的客户知识库。
 - 原文 DOCX、降AI DOCX 不改；还原稿另存为新文件（默认与降AI稿同目录）。
 - 知识库里只写本篇写作记录目录（过程文件在 `降AI还原/<降AI文件名>/`，finalize 时更新记录本身和 `00_文章台账.md`）；正式知识、源资料只读。
-- 事实只能来自本篇资料包（K#/R#）。不凭记忆补数字、型号、认证、承诺；资料包第三部分（口径避坑）的说法不写成确定事实；正文不提知识库、资料包、来源；不写竞品。
+- 事实只能来自本篇资料包（K#/R#）。不凭记忆补数字、型号、认证、承诺；资料包第三部分（口径避坑）的说法不写成确定事实；正文不出现知识库、资料包、FAQ、检查表、指南等来源名称（降AI稿里提到的，换成第一人称 on file / our files 说法，见第 3 步）；不写竞品。
 - 保留降AI的语气和句子是目标之一：能改一个从句就不改整句，能改整句就不改整段。
 - **必须走脚本，禁止自写替代脚本**：还原 DOCX 必须通过 `scripts/restore_article.py`（`prepare` → `decisions.json` → `build` → `finalize`）生成，严禁绕开脚本手写 `python-docx` / XML 重建脚本。
 - **冲突与边界先确认再执行**：
@@ -59,8 +59,8 @@ python scripts/restore_article.py prepare --original "<原文.docx>" --humanized
    - 能改一个词就不改从句，能改从句就不改整句；**严禁顺手重写未出错的句子、润色成 AI 腔或抄回原文**。
    - **严禁同义词回滚**：降AI工具靠把高频词和模板句式换成低频同义表达来降AI（如 `unloading ↔ discharge`、`lifting ↔ hoisting`、`confirmed ↔ validated`、`preliminary ↔ early`、`Only when ... ↔ Confirm ... before ...`），换回原文措辞会让 AI 率大幅反弹。**只要不改变事实边界、不改错型号/规格/材质/标准，一律保留降AI原词和原句式**。
    - **不要把原文里本没写的资料包长句在还原阶段新塞进正文**：只在降AI确实说错或漏关键限定时，补最小限定词/短语。
-   - **提到资料/来源的降AI句不删，改写成中性事实句**：降AI稿常出现 “There is no information in the pack …”“These are highlighted within the overseas project checklist …”“Note however that this is not universally presumed …” 这类笨拙句。正文不能提资料包/来源，但**严禁整句删除**（删掉笨拙句会让全文变顺、AI 率回升）：用该句自己的词和别扭语序改成中性事实陈述，如 “There is no information in the pack about the K1's packed size and weight” → “KUNGU has not yet confirmed the packed size and weight of the K1”；“These are highlighted within the overseas project checklist” → “These are highlighted as items to check for overseas projects”。
-   - **补限定条件必须借用降AI句已有的词和结构**：把限定词/从句并进原句（如在原句末加 “…, depending on the order” 或改动词 “will” → “may”），**不要另起独立的短祈使句或模板句**（如 “Do not assume these are standard K1 fittings.”“Responsibilities will differ depending on the order.”），也不要随手加 “as agreed” 这类干净的套话。
+   - **提到资料/来源的降AI句：只换来源名词短语，换成第一人称 on file 说法，其余一字不改**：降AI稿常出现 “There is no information in the pack …”“… within our knowledge pack …”“As noted in the transport and discharge guidance …”“Although the FAQ section highlights …”“… within the overseas project checklist …” 这类笨拙句。正文不能出现资料包/FAQ/指南/检查表等来源名称，但**严禁整句删除**，**也严禁改写成第三人称中性句**（“As noted by KUNGU”“KUNGU has not yet confirmed …”“in line with the agreement” 会让 AI 率回升）。只把来源名词短语换成 `on file` / `our files` / `what we have on file` / `in our records`，保留句子其余部分，包括 we/our 口吻和别扭语序。实测（P-007，同一检测器）：降AI稿 13.5%；只删掉 4 处资料包提法后 44.7%；改成 on file 说法后 14.5%。示例：in our knowledge pack → on our files；within our knowledge pack → that we have on file；As noted in the transport and discharge guidance → As noted in what we have on file；the FAQ section highlights → our files highlight；There is no information in the pack on … → We have nothing on file as yet on …。
+   - **补限定条件必须借用降AI句已有的词和结构**：把限定词/从句并进原句（如在原句末加 “…, depending on the order” 或改动词 “will” → “may”），**不要另起独立的短祈使句或模板句**（如 “Do not assume these are standard K1 fittings.”“Responsibilities will differ depending on the order.”），也不要随手加 “as agreed”“in line with the agreement” 这类干净的套话。降AI句里 “in line with this guidance” 这类来源短语按上一条换成 “in line with what we have on file”，不顺手改成别的限定。
    - **降AI只是同义换词且事实和限定条件都完整时，一字不改保留降AI原文**，只从降AI原文摘句填入 `cites`，`fixed` 保持 `false`。
    - 确实有问题时，只在降AI句子上做最小修改：改正错误、补回限定条件（版本/型号范围、平台或材质、适用工况、前提条件、数量、条件语气）、换回原文的专业术语和型号、把原文链接的**锚文本原样**自然写进句子（脚本按锚文本自动挂回原链接，找不到会报错）；降AI里缺失的单元用降AI语气重写一句；只有个别段落被降AI改得完全无法局部修补时，才在 `minimal` 里对该单段回退原句并在 `note` 注明。不加资料包没有的新事实。
 3. **`fixed`**：只有确实出现事实说反、范围扩大、丢关键限定、专业型号/材质错换或无条件承诺语气时才设 `true`（用于质量报告的保真度阈值统计，单段尽量保持 `≥ 75%` 重合度）。只是挂链接、不改知识就保持 `false`。
@@ -73,7 +73,7 @@ prepare 已自动把以下降AI常见问题标进工作单并列入 decisions：
 - **丢了术语/数字**：原文该段有、降AI没有的型号、规格、带数字的参数、缩写、专有名词和 `大纲.md` 关键词。逐个判断：被换成近义词或删掉的专业术语一律换回；只是同义改写（如 LAN ↔ local network）可以保留。
 - **新增绝对范围词**：原文该段没有的 all/every/any + 产品类名词（通用名词加上本篇关键词的中心词，如 valves、kiosks、panels）、always / never / guaranteed / 100% 等（否定句不报）。有资料支撑可保留（在 note 写依据），否则改回原文的限定说法。
 - **标题丢了大纲关键词**：只在降AI标题里补回关键词（可调整一两个词让语法通顺），其余保留降AI措辞。
-- **提到资料/来源**：降AI句里出现 in the pack / no information / within the … checklist / not specified in the … 等。按上面规则用原词改写成中性事实句，不删。
+- **提到资料/来源**：降AI句里出现 in the pack / knowledge pack / no information / within the … checklist / as noted in … guidance / FAQ section / not specified in the … 等。按上面规则只把来源短语换成第一人称 on file 说法，不删、不改成第三人称。
 - 不强制统一英式/美式拼写（如 `analyse` vs `analyze`），避免因改拼写诱发过度重写；仅在原词引发歧义时再改。
 
 还要扫一遍**不在 decisions 里的单元**：降AI可能引入新数字、单位或更确定的语气（“will”“ensures”）。需要改的，照同样字段在 `decisions.json` 里新增该单元（键为单元编号）。

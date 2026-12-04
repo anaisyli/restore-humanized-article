@@ -99,7 +99,7 @@ AI 会自己找到这篇的写作记录（按原文 H1 在大纲里反查），�
 
 还原稿沿用原文的标题层级（H1/H2/H3 样式）、列表、表格、图片（含图注位置和 alt 文本）、文本框、批注和关键词链接；**标题文字默认保留降AI的写法**（含 H1 和大纲里的 H2/H3），只在降AI标题丢了大纲关键词时把关键词补进降AI标题——把标题整句换回写作 Skill 的祈使句模板（如 “Start with …”“Make a go/no-go decision …”）会让 AI 率明显回升。确需 H1 或大纲标题和原文一致（SEO/记录对账）时，prepare 加 `--lock-headings h1` 或 `--lock-headings outline`。
 
-降AI稿里那些“笨拙”的句子是降 AI 率的关键：提到资料/来源的句子（如 “There is no information in the pack …”）**不整句删除**，而是用该句原词改写成中性事实句（如 “KUNGU has not yet confirmed the packed size and weight of the K1”）；补限定条件时借用降AI句里已有的词并入原句，不另起 “Do not assume …”“Responsibilities will differ …” 这类模板短句。
+降AI稿里那些“笨拙”的句子是降 AI 率的关键：提到资料/来源的句子（如 “There is no information in the pack …”“As noted in the transport and discharge guidance …”）**不删句，也不改成第三人称中性句**（“As noted by KUNGU”“KUNGU has not yet confirmed …” 实测会让 AI 率回升），只把来源短语换成第一人称 on file 说法，其余一字不改：“There is no information in the pack on …” → “We have nothing on file as yet on …”，“within our knowledge pack” → “that we have on file”，“Although the FAQ section highlights” → “Although our files highlight”（P-007 实测：降AI稿 13.5%，删掉这几处 44.7%，改成 on file 说法 14.5%）；补限定条件时借用降AI句里已有的词并入原句，不另起 “Do not assume …”“Responsibilities will differ …” 这类模板短句。
 
 **质量报告**（`降AI还原/<降AI文件名>/质量报告.md`）逐项打勾：
 
@@ -116,8 +116,8 @@ AI 会自己找到这篇的写作记录（按原文 H1 在大纲里反查），�
 | ⚠ 关键词出现次数 | 大纲关键词在还原稿/原文里各出现几次，少了就提醒 |
 | ⚠ 丢失的术语/型号/数字 | 原文这段有、还原稿没有的型号、规格、缩写、专有名词、关键词，**只提醒**：同义改写可以留，专业术语要换回 |
 | ⚠ 新增绝对范围词 | 原文没有、还原稿出现的 all models / every valve / always / guaranteed 等，**只提醒**：有资料支撑可以留 |
-| ⚠ 正文仍提到资料/来源 | “in the pack”“no information”“within the … checklist” 等，**只提醒**：用原词改写成中性事实句 |
-| ⚠ 整句删掉的降AI句 | 降AI稿里有、还原稿整句没了的句子，**只提醒**：提到资料的句子应改写保留而不是删 |
+| ⚠ 正文仍提到资料/来源 | “in the pack”“no information”“within the … checklist”“FAQ section” 等，**只提醒**：只把来源短语换成 on file / our files 说法 |
+| ⚠ 整句删掉的降AI句 | 降AI稿里有、还原稿整句没了的句子，**只提醒**：提到资料的句子应换成 on file 说法保留而不是删 |
 | ⚠ 新增独立短句/模板句 | 还原稿新加的、不是由降AI句改出来的短句，**只提醒**：限定条件应并进原句 |
 | 与降AI版文字重合度 | 越高越接近降AI稿 |
 | 降AI保真度（正文，不含锁定标题） | 正文重合度需 ≥ 85%，且非知识修改段重合度 ≥ 85%（禁止同义词回滚，防止 AI 率反弹） |

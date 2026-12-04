@@ -284,6 +284,12 @@ class RestoreTest(unittest.TestCase):
         self.assertTrue(ra.source_flags("As noted in the transport and discharge guidance, this will differ."))
         self.assertEqual(ra.source_flags("The camp should check the power source before delivery."), [])
         self.assertEqual(ra.source_flags("Local installation comes with remote guidance as agreed."), [])
+        self.assertIn("on file", ra.source_flags("Although the FAQ section highlights common provision.")[0])
+        for fixed in ("We have nothing on file as yet on the packed size and weight of the K1.",
+                      "As noted in what we have on file, this will differ depending on the order.",
+                      "Although our files highlight common provision, the K1 data that we have on file is unverified.",
+                      "This is listed in our records."):
+            self.assertEqual(ra.source_flags(fixed), [], fixed)
         hum = ("There is no information in the pack about the packed size of the K1. "
                "The base needs to be level, which is something the camp will have to sort out.")
         restored = ("KUNGU has not yet confirmed the packed size of the K1. "
