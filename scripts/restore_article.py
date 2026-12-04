@@ -22,6 +22,7 @@ from datetime import datetime
 from html import unescape
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 from xml.sax.saxutils import escape
 
 VERSIONS = {"minimal": "最小改动", "revert": "整句回原文"}
@@ -31,7 +32,7 @@ DONE = "已核对"
 
 # ---------------------------------------------------------------- DOCX reading
 
-BLOCK_RE = re.compile(r"(?s)<w:tbl>.*?</w:tbl>|<w:p(?=[ >/])[^>]*/>|<w:p(?=[ >])[^>]*>.*?</w:p>")
+BLOCK_RE = re.compile(r"(?s)<w:tbl(?=[ >])[^>]*>.*?</w:tbl>|<w:p(?=[ >/])[^>]*/>|<w:p(?=[ >])[^>]*>.*?</w:p>")
 PARA_RE = re.compile(r"(?s)<w:p(?=[ >/])[^>]*/>|<w:p(?=[ >])[^>]*>.*?</w:p>")
 PIECE_RE = re.compile(r"(?s)<w:hyperlink\b[^>]*>.*?</w:hyperlink>|<w:r(?=[ >])[^>]*>.*?</w:r>|<w:r/>")
 TEXT_RE = re.compile(r"(?s)<w:t(?:\s[^>]*)?>(.*?)</w:t>|<w:t(?:\s[^>]*)?/>|<w:(tab|br|cr)\b[^>]*/>")
@@ -39,6 +40,14 @@ TEXT_RE = re.compile(r"(?s)<w:t(?:\s[^>]*)?>(.*?)</w:t>|<w:t(?:\s[^>]*)?/>|<w:(t
 TXBX_RE = re.compile(r"(?s)<w:txbxContent>.*?</w:txbxContent>")
 MEDIA_RE = re.compile(r"<w:(?:drawing|pict|object)\b")
 MASK_RE = re.compile("\x00TXBX(\\d+)\x00")
+META_KEY_RE = re.compile(
+    r"^(?:meta\s*(?:title|description)|seo\s*(?:title|description|metadata|keywords?)|"
+    r"(?:url\s*)?slug|permalink|canonical(?:\s*url)?|(?:focus|primary|secondary|target|main)\s*keywords?|"
+    r"title\s*tag|og[:\s]?\w+|schema(?:\s*type)?|excerpt|tags?|categor(?:y|ies)|"
+    r"seo\s*标题|元标题|元描述|核心关键词|主关键词|次关键词|长尾关键词|url\s*别名|网址别名|文章摘要)$",
+    re.I,
+)
+RESTORED_SUFFIX_RE = re.compile(r"(?:-还原-(?:最小改动|整句回原文)|-格式还原)$")
 
 
 def mask_textboxes(xml: str) -> tuple[str, list[str]]:
@@ -88,6 +97,7 @@ def kind_of(style_name: str, p: str) -> str:
 def parse_paragraph(p: str, rels: dict[str, str]) -> dict[str, Any]:
     """Text, links, and the non-text pieces (images, text boxes, bookmarks) that must survive the rewrite."""
     text, links, rprs, link_rpr, before, after = [], [], [], {}, [], []
+    rpr_weights: dict[str, int] = {}
     for m in PIECE_RE.finditer(p):
         piece = m.group(0)
         if piece.startswith("<w:hyperlink"):
@@ -109,10 +119,15 @@ def parse_paragraph(p: str, rels: dict[str, str]) -> dict[str, Any]:
         t = run_text(piece)
         if t:
             rp = re.search(r"(?s)<w:rPr>.*?</w:rPr>", piece)
-            rprs.append(rp.group(0) if rp else "")
+            rpr_val = rp.group(0) if rp else ""
+            rprs.append(rpr_val)
+            w = len(t.strip())
+            if w:
+                rpr_weights[rpr_val] = rpr_weights.get(rpr_val, 0) + w
             text.append(t)
-    return {"text": "".join(text), "links": links, "rpr": rprs[0] if rprs else "",
-            "link_rpr": link_rpr, "mixed_format": len(set(rprs)) > 1,
+    dominant_rpr = max(rpr_weights, key=rpr_weights.get) if rpr_weights else (rprs[0] if rprs else "")
+    return {"text": "".join(text), "links": links, "rpr": dominant_rpr,
+            "link_rpr": link_rpr, "mixed_format": len(rpr_weights) > 1,
             "keep_before": re.findall(r"<w:bookmarkStart\b[^>]*/>", p) + before,
             "keep_after": after + re.findall(r"<w:bookmarkEnd\b[^>]*/>", p),
             "media": len(MEDIA_RE.findall(p))}
@@ -143,23 +158,52 @@ def docx_inventory(path: Path) -> dict[str, int]:
     with zipfile.ZipFile(path) as z:
         media = sum(1 for n in z.namelist() if n.startswith("word/media/"))
     return {"图片": len(re.findall(r"<w:drawing\b|<w:pict\b", xml)), "媒体文件": media,
-            "文本框": len(TXBX_RE.findall(xml)), "表格": xml.count("<w:tbl>"), "链接": xml.count("<w:hyperlink")}
+            "文本框": len(TXBX_RE.findall(xml)), "表格": len(re.findall(r"<w:tbl(?=[ >])", xml)),
+            "链接": xml.count("<w:hyperlink")}
+
+
+def is_metadata_table(tbl_xml: str) -> bool:
+    """Detect trailing 2-column SEO/CMS metadata tables so they stay untouched and don't distort alignment."""
+    rows = []
+    for row in re.findall(r"(?s)<w:tr\b.*?</w:tr>", tbl_xml):
+        cells = [re.sub(r"\s+", " ", run_text(c)).strip() for c in re.findall(r"(?s)<w:tc(?=[ >])[^>]*>.*?</w:tc>", row)]
+        if any(cells):
+            rows.append(cells)
+    if len(rows) < 3 or any(len(r) > 2 for r in rows):
+        return False
+    if sum(1 for r in rows if len(r) == 2) / len(rows) < 0.8:
+        return False
+    hits = sum(1 for r in rows if len(r) == 2 and META_KEY_RE.match(r[0].strip().rstrip(":：")))
+    return hits >= 3
 
 
 def original_units(path: Path) -> list[dict[str, Any]]:
     """Text-bearing units of the original, in reading order, with their XML spans (text boxes masked) for rewriting.
-    Paragraphs without text (pure images, spacing) are not units and stay untouched."""
+    Paragraphs without text (pure images, spacing) and trailing SEO metadata tables are not units and stay untouched."""
     raw, rels, styles = read_docx(path)
     xml, _ = mask_textboxes(raw)
+    blocks = [b.group(0) for b in BLOCK_RE.finditer(xml)]
+    skip_tbls: set[int] = set()
+    for idx in range(len(blocks) - 1, -1, -1):
+        blk = blocks[idx]
+        if blk.startswith("<w:tbl"):
+            if is_metadata_table(blk):
+                skip_tbls.add(idx)
+                continue
+            break
+        if not run_text(blk).strip():
+            continue
+        break
     units: list[dict[str, Any]] = []
     heading = ""
     tcount = 0
-    for b in BLOCK_RE.finditer(xml):
-        block = b.group(0)
-        if block.startswith("<w:tbl>"):
+    for idx, block in enumerate(blocks):
+        if block.startswith("<w:tbl"):
+            if idx in skip_tbls:
+                continue
             tcount += 1
             for r, row in enumerate(re.findall(r"(?s)<w:tr\b.*?</w:tr>", block), 1):
-                for c, cell in enumerate(re.findall(r"(?s)<w:tc>.*?</w:tc>", row), 1):
+                for c, cell in enumerate(re.findall(r"(?s)<w:tc(?=[ >])[^>]*>.*?</w:tc>", row), 1):
                     for p in PARA_RE.finditer(cell):
                         info = parse_paragraph(p.group(0), rels)
                         if info["text"].strip():
@@ -179,6 +223,18 @@ def original_units(path: Path) -> list[dict[str, Any]]:
     return units
 
 
+def clean_humanized_line(line: str) -> str:
+    """Strip Markdown markers (headings, bullets, bold/italic, links) without breaking technical '*' like M3*18T."""
+    line = line.strip()
+    line = re.sub(r"^#{1,6}\s+", "", line)
+    line = re.sub(r"^(?:[-*+•▪]\s+|\d{1,2}[.)]\s+)", "", line)
+    line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
+    line = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__", lambda m: m.group(1) or m.group(2), line)
+    line = re.sub(r"(?:^\*\*|\*\*$)", "", line)
+    line = re.sub(r"(?<![A-Za-z0-9*])\*(?=\S)([^*]+?)(?<=\S)\*(?![A-Za-z0-9*])", r"\1", line)
+    return line.strip()
+
+
 def humanized_units(path: Path) -> list[str]:
     """Humanized paragraphs from a DOCX, or from .txt/.md pasted out of a web humanizer (one paragraph per line)."""
     if path.suffix.lower() in {".txt", ".md", ".markdown"}:
@@ -188,11 +244,9 @@ def humanized_units(path: Path) -> list[str]:
             if not line or re.fullmatch(r"\|?[\s:|-]+\|?", line):
                 continue
             if line.startswith("|"):
-                out += [c.strip() for c in line.strip("|").split("|") if c.strip()]
+                out += [c for c in (clean_humanized_line(x) for x in line.strip("|").split("|")) if c]
                 continue
-            line = re.sub(r"^(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)", "", line)
-            line = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: m.group(1) or m.group(2), line)
-            line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line).strip()
+            line = clean_humanized_line(line)
             if line:
                 out.append(line)
         return out
@@ -201,6 +255,9 @@ def humanized_units(path: Path) -> list[str]:
     out = []
     for p in PARA_RE.finditer(xml):
         t = re.sub(r"\s+", " ", run_text(p.group(0))).strip()
+        if not t or re.fullmatch(r"\|?[\s:|-]+\|?", t):
+            continue
+        t = clean_humanized_line(t)
         if t:
             out.append(t)
     return out
@@ -446,23 +503,138 @@ def find_record(vault: Path, title: str, original: Path) -> Path:
     return hits[0]
 
 
+# ---------------------------------------------------------------- tolerant input paths
+
+def clean_raw_path(raw: str) -> Path:
+    """Strip accidental template angle brackets/quotes and decode Windows Explorer search-ms: location URIs."""
+    s = raw.strip()
+    pairs = {"<": ">", '"': '"', "'": "'", "“": "”", "‘": "’"}
+    while len(s) >= 2 and s[0] in pairs and s[-1] == pairs[s[0]]:
+        s = s[1:-1].strip()
+    if s.lower().startswith("search-ms:"):
+        m = re.search(r"location:([^&]+)", s, re.I)
+        if not m:
+            raise SystemExit(f"无法从 Windows 搜索地址解析出本地路径，请提供文件或文件夹路径：{raw}")
+        s = unquote(m.group(1)).strip().strip('"\'“”')
+    return Path(s).expanduser().resolve()
+
+
+def _list_candidates(folder: Path, exts: set[str]) -> list[Path]:
+    return sorted(p for p in folder.iterdir()
+                  if p.is_file() and p.suffix.lower() in exts and not p.name.startswith("~$")
+                  and not RESTORED_SUFFIX_RE.search(p.stem))
+
+
+def _text_lang(sample: str) -> str:
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", sample))
+    latin = len(re.findall(r"[A-Za-z]", sample))
+    return "zh" if cjk > latin else "en"
+
+
+def _file_lang(path: Path) -> str:
+    if path.suffix.lower() == ".docx":
+        xml, _, _ = read_docx(path)
+        sample = run_text(xml)[:2000]
+    else:
+        sample = path.read_text(encoding="utf-8", errors="replace")[:2000]
+    return _text_lang(sample)
+
+
+def _pick_by_other(cands: list[Path], other: Path) -> Path | None:
+    same_lang = [c for c in cands if _file_lang(c) == _file_lang(other)]
+    if len(same_lang) == 1:
+        return same_lang[0]
+    pool = same_lang or cands
+    scored = sorted(((difflib.SequenceMatcher(None, norm(c.stem), norm(other.stem)).ratio(), c) for c in pool),
+                    key=lambda x: x[0], reverse=True)
+    if len(scored) >= 2 and scored[0][0] >= 0.6 and scored[0][0] - scored[1][0] >= 0.2:
+        return scored[0][1]
+    return None
+
+
+def resolve_input_pair(orig_raw: str, hum_raw: str) -> tuple[Path, Path]:
+    """Resolve --original and --humanized, supporting <...>, search-ms: URIs, and folder auto-selection."""
+    orig_p, hum_p = clean_raw_path(orig_raw), clean_raw_path(hum_raw)
+    if orig_p.is_dir():
+        orig_cands = _list_candidates(orig_p, {".docx"})
+        if not orig_cands:
+            raise SystemExit(f"原文文件夹里没有找到 .docx 文件：{orig_p}")
+    elif orig_p.is_file():
+        if orig_p.suffix.lower() != ".docx":
+            raise SystemExit(f"原文必须是 .docx 文件：{orig_p}")
+        orig_cands = [orig_p]
+    else:
+        raise SystemExit(f"找不到原文文件或文件夹：{orig_p}")
+
+    if hum_p.is_dir():
+        hum_cands = _list_candidates(hum_p, {".docx", ".txt", ".md", ".markdown"})
+        if not hum_cands:
+            raise SystemExit(f"降AI稿文件夹里没有找到 .docx/.txt/.md 文件：{hum_p}")
+    elif hum_p.is_file():
+        if hum_p.suffix.lower() not in {".docx", ".txt", ".md", ".markdown"}:
+            raise SystemExit(f"降AI稿必须是 .docx/.txt/.md 文件：{hum_p}")
+        hum_cands = [hum_p]
+    else:
+        raise SystemExit(f"找不到降AI稿文件或文件夹：{hum_p}")
+
+    orig = orig_cands[0] if len(orig_cands) == 1 else None
+    hum = hum_cands[0] if len(hum_cands) == 1 else None
+    if orig is None and hum is not None:
+        orig = _pick_by_other(orig_cands, hum)
+    elif hum is None and orig is not None:
+        hum = _pick_by_other(hum_cands, orig)
+    elif orig is None and hum is None:
+        pairs = [(o, h) for o in orig_cands for h in hum_cands
+                 if _file_lang(o) == _file_lang(h) and difflib.SequenceMatcher(None, norm(o.stem), norm(h.stem)).ratio() >= 0.7]
+        if len(pairs) == 1:
+            orig, hum = pairs[0]
+
+    if orig is None:
+        raise SystemExit(f"原文文件夹 {orig_p} 里有多个候选 .docx，请指定具体文件：" + "、".join(c.name for c in orig_cands))
+    if hum is None:
+        raise SystemExit(f"降AI稿文件夹 {hum_p} 里有多个候选文件，请指定具体文件：" + "、".join(c.name for c in hum_cands))
+
+    if orig_p.is_dir() or orig_raw.strip().lower().startswith("search-ms:"):
+        print(f"[自动识别原文] {orig}", file=sys.stderr)
+    if hum_p.is_dir() or hum_raw.strip().lower().startswith("search-ms:"):
+        print(f"[自动识别降AI稿] {hum}", file=sys.stderr)
+    return orig, hum
+
+
 # ---------------------------------------------------------------- prepare
 
 def cmd_prepare(a: argparse.Namespace) -> int:
-    original, humanized = Path(a.original).resolve(), Path(a.humanized).resolve()
+    original, humanized = resolve_input_pair(a.original, a.humanized)
     units = original_units(original)
     h1 = next((u["text"].strip() for u in units if u["kind"] == "h1"), "")
-    record = Path(a.record).resolve() if a.record else find_record(Path(a.vault).resolve(), h1, original) if a.vault else None
-    if not record or not (record / "大纲.md").is_file():
-        raise SystemExit("找不到写作记录目录（需要含 大纲.md），请用 --record 或 --vault 指定。")
-    outline_text = (record / "大纲.md").read_text(encoding="utf-8")
-    fields = parse_front(outline_text)
-    title = fields.get("title_or_topic") or h1
-    locked = outline_headings(outline_text)
+    format_only = bool(getattr(a, "format_only", False))
+    if format_only:
+        record = None
+        fields: dict[str, str] = {}
+        title = h1
+        locked: set[str] = set()
+        old_rows: list[tuple[str, list[str]]] = []
+        facts: dict[str, dict[str, Any]] = {}
+        keywords: list[str] = []
+        language = _text_lang(" ".join(u["text"] for u in units))
+        work = clean_raw_path(a.work) if a.work else humanized.parent / "_降AI格式还原" / humanized.stem
+    else:
+        rec_raw = clean_raw_path(a.record) if a.record else None
+        vault_raw = clean_raw_path(a.vault) if a.vault else None
+        record = rec_raw if rec_raw else find_record(vault_raw, h1, original) if vault_raw else None
+        if not record or not (record / "大纲.md").is_file():
+            raise SystemExit("找不到写作记录目录（需要含 大纲.md），请用 --record 或 --vault 指定；若仅需套用原文格式请加 --format-only。")
+        outline_text = (record / "大纲.md").read_text(encoding="utf-8")
+        fields = parse_front(outline_text)
+        title = fields.get("title_or_topic") or h1
+        locked = outline_headings(outline_text)
+        old_rows = parse_citations(original_records(record) / "引用表.md")
+        facts = load_facts(record)
+        keywords = parse_list(fields.get("keywords", ""))
+        language = fields.get("target_language") or "en"
+        work = clean_raw_path(a.work) if a.work else record / "降AI还原" / humanized.stem
     hum = humanized_units(humanized)
     pairs = align([u["text"] for u in units], hum)
-    old_rows = parse_citations(original_records(record) / "引用表.md")
-    facts = load_facts(record)
     unplaced = []
     by_unit: dict[str, list[tuple[str, list[str]]]] = {}
     for q, ids in old_rows:
@@ -472,19 +644,18 @@ def cmd_prepare(a: argparse.Namespace) -> int:
         else:
             unplaced.append((q, ids))
 
-    work = Path(a.work).resolve() if a.work else record / "降AI还原" / humanized.stem
     if (work / "decisions.json").is_file() and not a.force:
         raise SystemExit(f"{work} 已有 decisions.json；要重新开始请加 --force（会覆盖已填写的决定）。")
     work.mkdir(parents=True, exist_ok=True)
 
     convention = spelling_convention(" ".join(u["text"] for u in units))
-    keywords = parse_list(fields.get("keywords", ""))
-    language = fields.get("target_language") or "en"
     absolute = absolute_re(keyword_nouns(keywords))
     plan_units, decisions, sheet = [], {}, []
-    sheet += [f"# 降AI还原工作单：{title}", "",
-              f"- 原文：`{original}`", f"- 降AI版：`{humanized}`", f"- 写作记录：`{record}`",
-              f"- 锁定标题（H1 一律用它）：**{title}**", "",
+    sheet += [f"# 降AI还原工作单：{title or original.stem}", "",
+              f"- 原文：`{original}`", f"- 降AI版：`{humanized}`",
+              ("- 模式：纯格式还原（`--format-only`，不做知识库核对与写作记录写回；若严格保留原句且锚文本被改写，可在 `decisions.json` 对应单元填 `\"anchor_overrides\": {\"原锚文本\": \"降AI现词组\"}`）"
+               if format_only else f"- 写作记录：`{record}`"),
+              f"- 锁定标题（H1 一律用它）：**{title}**" if title else "- 锁定标题：（未检测到 H1）", "",
               "每个单元给出：原文、对齐到的降AI文字、原文引用的知识点（K/R 原文）。按 SKILL.md 第 3 步在 `decisions.json` 里逐条处理。", ""]
     for u, idx in zip(units, pairs):
         htext = " ".join(hum[j] for j in idx)
@@ -497,8 +668,8 @@ def cmd_prepare(a: argparse.Namespace) -> int:
         if u["links"]:
             flags.append("含链接：" + "、".join(f"「{l['anchor']}」" for l in u["links"]))
         if u["mixed_format"]:
-            flags.append("原文本段有多种字体格式，还原后统一成首段格式")
-        is_locked = u["kind"] == "h1" or (u["kind"] in {"h2", "h3"} and norm(u["text"]) in locked)
+            flags.append("原文本段有多种字体格式，还原后统一成该段主体格式")
+        is_locked = (u["kind"] == "h1" and bool(title)) or (not format_only and u["kind"] in {"h2", "h3"} and norm(u["text"]) in locked)
         if is_locked and u["kind"] != "h1":
             flags.append("大纲锁定标题，沿用原文")
         if u["media"]:
@@ -508,7 +679,8 @@ def cmd_prepare(a: argparse.Namespace) -> int:
         plan_units.append({"id": u["id"], "kind": u["kind"], "where": u["where"], "section": u["section"],
                            "original": u["text"], "humanized": htext, "humanized_index": idx, "locked": is_locked,
                            "links": u["links"], "media": u["media"], "old_cites": [{"quote": q, "ids": ids} for q, ids in cites]})
-        if not is_locked and (cites or not idx or u["links"] or style):
+        need_decision = (not is_locked and (not idx or len(idx) > 1 or u["links"])) if format_only else (not is_locked and (cites or not idx or u["links"] or style))
+        if need_decision:
             decisions[u["id"]] = {"status": PENDING, "minimal": htext or u["text"], "cites": [], "fixed": False, "note": ""}
         label = {"h1": "H1", "h2": "H2", "h3": "H3", "list": "列表", "cell": u["where"], "para": "段落"}.get(u["kind"], u["kind"])
         sheet += [f"## {u['id']} · {label}" + (f" · 所在节：{u['section']}" if u["section"] and u["kind"] != "h1" else ""), ""]
@@ -526,15 +698,16 @@ def cmd_prepare(a: argparse.Namespace) -> int:
     if len(hum) and not any(pairs):
         print("警告：没有任何段落对上，确认两个文件是同一篇文章。", file=sys.stderr)
 
-    meta = {"original": str(original), "humanized": str(humanized), "record": str(record), "title": title,
-            "vault": fields.get("vault", ""), "constraints": fields.get("constraints", ""), "spelling": convention,
+    meta = {"original": str(original), "humanized": str(humanized), "record": str(record) if record else "", "format_only": format_only,
+            "title": title, "vault": fields.get("vault", ""), "constraints": fields.get("constraints", ""), "spelling": convention,
             "keywords": keywords, "language": language, "inventory": docx_inventory(original),
             "created": datetime.now().isoformat(timespec="seconds"), "units": plan_units,
             "humanized_units": hum, "unplaced_old_cites": [{"quote": q, "ids": ids} for q, ids in unplaced]}
     (work / "plan.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     (work / "decisions.json").write_text(json.dumps(decisions, ensure_ascii=False, indent=2), encoding="utf-8")
     (work / "工作单.md").write_text("\n".join(sheet), encoding="utf-8")
-    print(json.dumps({"work": str(work), "record": str(record), "title": title, "units": len(units),
+    print(json.dumps({"work": str(work), "record": str(record) if record else "", "format_only": format_only,
+                      "original": str(original), "humanized": str(humanized), "title": title, "units": len(units),
                       "humanized_paragraphs": len(hum), "to_review": len(decisions),
                       "unaligned": [u["id"] for u, p in zip(units, pairs) if not p],
                       "unplaced_old_cites": len(unplaced)}, ensure_ascii=False, indent=2))
@@ -603,7 +776,8 @@ def version_texts(plan: dict[str, Any], decisions: dict[str, Any]) -> dict[str, 
     return out
 
 
-def write_docx(original: Path, units: list[dict[str, Any]], texts: dict[str, str], dest: Path) -> list[str]:
+def write_docx(original: Path, units: list[dict[str, Any]], texts: dict[str, str], dest: Path,
+               anchor_overrides: dict[str, dict[str, str]] | None = None) -> list[str]:
     """Rewrite only the text of each unit inside the original package: styles, numbering, images (word/media),
     text boxes, headers/footers, relationships and page setup all come from the original untouched."""
     with zipfile.ZipFile(original) as z:
@@ -615,7 +789,9 @@ def write_docx(original: Path, units: list[dict[str, Any]], texts: dict[str, str
         k = xml.find(u["xml"], cursor)
         if k < 0:
             raise SystemExit(f"{u['id']} 在原文 XML 里定位失败，原文文件是否在 prepare 后被改过？")
-        runs, missing = build_runs(texts[u["id"]], u["rpr"], u["links"], u["link_rpr"])
+        overrides = (anchor_overrides or {}).get(u["id"]) or {}
+        links = [{**l, "anchor": overrides.get(l["anchor"]) or l["anchor"]} for l in u["links"]]
+        runs, missing = build_runs(texts[u["id"]], u["rpr"], links, u["link_rpr"])
         problems += [f"{u['id']} 找不到链接锚文本「{m}」" for m in missing]
         runs = "".join(u.get("keep_before", [])) + runs + "".join(u.get("keep_after", []))
         parts += [xml[cursor:k], rewrite_paragraph(u["xml"], runs)]
@@ -631,7 +807,7 @@ def write_docx(original: Path, units: list[dict[str, Any]], texts: dict[str, str
 
 
 def compile_scripts(a: argparse.Namespace) -> Path:
-    cands = [a.compile_scripts] if getattr(a, "compile_scripts", None) else []
+    cands = [clean_raw_path(a.compile_scripts)] if getattr(a, "compile_scripts", None) else []
     here = Path(__file__).resolve().parents[2]
     cands += [os.environ.get("COMPILE_KB_SCRIPTS"), here / "compile-enterprise-knowledge" / "scripts",
               Path.home() / ".codex" / "skills" / "compile-enterprise-knowledge" / "scripts"]
@@ -666,7 +842,7 @@ def words(texts: list[str]) -> int:
 
 
 def cmd_build(a: argparse.Namespace) -> int:
-    work = Path(a.work).resolve()
+    work = clean_raw_path(a.work)
     plan = json.loads((work / "plan.json").read_text(encoding="utf-8"))
     decisions = json.loads((work / "decisions.json").read_text(encoding="utf-8"))
     pending = [k for k, d in decisions.items() if d.get("status") != DONE]
@@ -680,23 +856,41 @@ def cmd_build(a: argparse.Namespace) -> int:
             q = c[0] if isinstance(c, list) else c.get("quote", "")
             if norm(q) not in norm(minimal):
                 errors.append(f"{k} 的引用原话不在它的 minimal 文字里：`{q}`")
+        overrides = d.get("anchor_overrides") or {}
         for l in plan_units.get(k, {}).get("links", []):
-            if l["anchor"].lower() not in minimal.lower():
-                errors.append(f"{k} 的 minimal 里缺少链接锚文本「{l['anchor']}」（原样写进句子里，脚本会自动挂链接）")
+            effective_anchor = overrides.get(l["anchor"]) or l["anchor"]
+            if effective_anchor.lower() not in minimal.lower():
+                errors.append(f"{k} 的 minimal 里缺少链接锚文本「{effective_anchor}」（原样写进句子里，脚本会自动挂链接）")
     if errors:
         raise SystemExit("decisions.json 需要先修正：\n- " + "\n- ".join(errors))
-    original, humanized, record = Path(plan["original"]), Path(plan["humanized"]), Path(plan["record"])
+    original, humanized = Path(plan["original"]), Path(plan["humanized"])
     units = {u["id"]: u for u in original_units(original)}
     if [u["id"] for u in plan["units"]] != list(units):
         raise SystemExit("原文 DOCX 的结构和 prepare 时不一致，请重新 prepare。")
-    scripts = compile_scripts(a)
-    out_dir = Path(a.out_dir).resolve() if a.out_dir else humanized.parent
+    out_dir = clean_raw_path(a.out_dir) if a.out_dir else humanized.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
     versions = version_texts(plan, decisions)
+    anchor_overrides = {k: d["anchor_overrides"] for k, d in decisions.items() if d.get("anchor_overrides")}
+
+    if plan.get("format_only"):
+        dest = out_dir / f"{humanized.stem}-格式还原.docx"
+        texts = versions["minimal"]["texts"]
+        problems = write_docx(original, list(units.values()), texts, dest, anchor_overrides=anchor_overrides)
+        result = {"docx": str(dest), "problems": problems, "words": words(list(texts.values())),
+                  "texts": texts, "inventory": docx_inventory(dest)}
+        report = format_only_quality_report(plan, decisions, result)
+        (work / "质量报告.md").write_text(report, encoding="utf-8")
+        (work / "修改说明.md").write_text(change_notes(plan, decisions), encoding="utf-8")
+        print(report)
+        return 0
+
+    record = Path(plan["record"])
+    scripts = compile_scripts(a)
     old_ids = {i for u in plan["units"] for c in u["old_cites"] for i in c["ids"]} | {i for c in plan["unplaced_old_cites"] for i in c["ids"]}
     results = {}
     for v, label in VERSIONS.items():
         dest = out_dir / f"{humanized.stem}-还原-{label}.docx"
-        problems = write_docx(original, list(units.values()), versions[v]["texts"], dest)
+        problems = write_docx(original, list(units.values()), versions[v]["texts"], dest, anchor_overrides=anchor_overrides)
         cit = work / f"引用表-{label}.md"
         cit.write_text(citation_table(versions[v]["rows"]), encoding="utf-8")
         chk = run_check(scripts, dest, record, cit, work / f"核对提示-{label}.md", work / f"引用追溯-{label}.md", plan["vault"])
@@ -796,6 +990,67 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], results: dic
     return "\n".join(lines)
 
 
+def format_only_quality_report(plan: dict[str, Any], decisions: dict[str, Any], result: dict[str, Any]) -> str:
+    inv0 = plan.get("inventory") or docx_inventory(Path(plan["original"]))
+    orig_links = [(u["id"], l) for u in plan["units"] for l in u["links"]]
+    overrides = [(uid, orig_a, new_a) for uid, d in decisions.items() for orig_a, new_a in (d.get("anchor_overrides") or {}).items()]
+    orig_texts = [u["original"] for u in plan["units"]]
+    keywords = plan.get("keywords") or []
+    convention = plan.get("spelling") or spelling_convention(" ".join(orig_texts))
+    absolute = absolute_re(keyword_nouns(keywords))
+    language = plan.get("language") or "en"
+    style = {u["id"]: f for u in plan["units"] if not u.get("locked")
+             for f in [style_flags(result["texts"][u["id"]], u["original"], convention, absolute, language)
+                       + term_flags(result["texts"][u["id"]], u["original"], keywords)] if f}
+
+    def mark(ok: bool, text: str) -> str:
+        return ("✅ " if ok else "❌ ") + text
+
+    h1_ok = (result["texts"][plan["units"][0]["id"]] == plan["title"]) if (plan["units"] and plan["units"][0]["kind"] == "h1" and plan["title"]) else True
+    h1_text = plan["title"] or "（无 H1）"
+    inv_keys = ("图片", "媒体文件", "文本框", "表格")
+    inv_ok = all(result["inventory"][k] == inv0[k] for k in inv_keys)
+    inv_summary = "，".join(f"{k} {result['inventory'][k]}/{inv0[k]}" for k in inv_keys)
+    link_summary = f"{len(orig_links) - len(result['problems'])}/{len(orig_links)}"
+    no_contact = not any("contact" in l["target"].lower() for _, l in orig_links)
+    links_header = "；".join(f"{l['anchor']} → {l['target']}" for _, l in orig_links) if orig_links else "无"
+
+    def count_cell(prefix: str) -> str:
+        n = sum(1 for fs in style.values() for f in fs if prefix in f)
+        return ("⚠ " if n else "✅ ") + f"{n} 处"
+
+    conv_label = "美式" if convention == "US" else "英式"
+    unit_count = f"{len(plan['units'])} 个单元"
+    no_contact_text = "是" if no_contact else "否"
+    overlap_text = f"{keep_ratio(plan, result['texts']):.0%}"
+    lines = [
+        f"# 降AI纯格式还原质量报告：{plan['title'] or Path(plan['original']).stem}", "",
+        "> ⚠ 本次为纯格式还原模式（--format-only），未做知识库资料包复核与引用表核对，未更新写作记录与文章台账。", "",
+        f"- 原文 {words(orig_texts)} 词；降AI版 {words(plan['humanized_units'])} 词",
+        f"- 原文链接 {len(orig_links)} 个：{links_header}", "",
+        "| 检查项 | 纯格式还原 |",
+        "| --- | --- |",
+        f"| H1 = 原文标题 | {mark(h1_ok, h1_text)} |",
+        f"| 结构（标题/列表/表格沿用原文） | {mark(True, unit_count)} |",
+        f"| 图片/文本框/表格与原文一致 | {mark(inv_ok, inv_summary)} |",
+        f"| 链接锚文本与目标 | {mark(not result['problems'], link_summary)} |",
+        f"| 链接不指向联系页 | {mark(no_contact, no_contact_text)} |",
+        f"| 词数 | ✅ {result['words']} |",
+        f"| ⚠ 丢失的术语/型号/数字（提醒） | {count_cell('丢了术语')} |",
+        f"| ⚠ 新增绝对范围词（提醒） | {count_cell('绝对范围词')} |",
+        f"| ⚠ 拼写混用（原文{conv_label}，提醒） | {count_cell('拼写')} |",
+        f"| 与降AI版文字重合度 | {overlap_text} |",
+        "",
+        f"- 文件：`{result['docx']}`",
+    ]
+    for uid, orig_a, new_a in overrides:
+        lines.append(f"- ⚠ {uid} 链接锚文本替换：「{orig_a}」→「{new_a}」（已保留原链接目标与样式）")
+    lines += [f"- ❌ {p}" for p in result["problems"]]
+    lines += [f"- ⚠ {uid}：{'；'.join(fs)}" for uid, fs in style.items()]
+    lines.append("")
+    return "\n".join(lines)
+
+
 def change_notes(plan: dict[str, Any], decisions: dict[str, Any]) -> str:
     lines = [f"# 修改说明：{plan['title']}", "", "只列出相对降AI版有改动的单元。", ""]
     for u in plan["units"]:
@@ -815,11 +1070,13 @@ def change_notes(plan: dict[str, Any], decisions: dict[str, Any]) -> str:
 # ---------------------------------------------------------------- finalize
 
 def cmd_finalize(a: argparse.Namespace) -> int:
-    work = Path(a.work).resolve()
+    work = clean_raw_path(a.work)
     plan = json.loads((work / "plan.json").read_text(encoding="utf-8"))
+    if plan.get("format_only"):
+        raise SystemExit("纯格式还原模式（--format-only）没有关联 10_写作记录，不能执行 finalize。")
     record, label = Path(plan["record"]), VERSIONS[a.version]
     humanized = Path(plan["humanized"])
-    docx = Path(a.docx).resolve() if a.docx else (Path(a.out_dir).resolve() if a.out_dir else humanized.parent) / f"{humanized.stem}-还原-{label}.docx"
+    docx = clean_raw_path(a.docx) if a.docx else (clean_raw_path(a.out_dir) if a.out_dir else humanized.parent) / f"{humanized.stem}-还原-{label}.docx"
     src_cit = work / f"引用表-{label}.md"
     if not docx.is_file() or not src_cit.is_file():
         raise SystemExit(f"没找到 {docx} 或 {src_cit}，先运行 build。")
@@ -831,7 +1088,12 @@ def cmd_finalize(a: argparse.Namespace) -> int:
                 shutil.copy2(record / f, arch / f)
         archived = str(arch)
     else:
-        hist = record / "_历史" / datetime.now().strftime("%Y%m%d-%H%M%S")
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        hist = record / "_历史" / stamp
+        n = 1
+        while hist.exists():
+            hist = record / "_历史" / f"{stamp}-{n}"
+            n += 1
         hist.mkdir(parents=True)
         for f in RECORD_FILES:
             if (record / f).is_file():
@@ -871,11 +1133,12 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     pp = sub.add_parser("prepare")
-    pp.add_argument("--original", required=True, help="写作 Skill 交付的原文 DOCX")
-    pp.add_argument("--humanized", required=True, help="降AI后的 DOCX")
+    pp.add_argument("--original", required=True, help="写作 Skill 交付的原文 DOCX（或所在文件夹）")
+    pp.add_argument("--humanized", required=True, help="降AI后的 DOCX/TXT/MD（或所在文件夹 / search-ms: 地址）")
     pp.add_argument("--record", help="本篇的 04_文章任务/10_写作记录/<task_key> 目录")
     pp.add_argument("--vault", help="知识库目录；不给 --record 时按 H1 标题查找写作记录")
     pp.add_argument("--work", help="过程目录，默认 <写作记录>/降AI还原/<降AI文件名>")
+    pp.add_argument("--format-only", action="store_true", help="纯格式还原模式：只套原文骨架与链接，不做知识库复核与写回")
     pp.add_argument("--force", action="store_true")
     for name in ("build", "finalize"):
         sp = sub.add_parser(name)

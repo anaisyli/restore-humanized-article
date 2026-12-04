@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "restore_article.py"
@@ -313,6 +314,146 @@ class RestoreTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         outline = (self.record / "大纲.md").read_text(encoding="utf-8")
         self.assertEqual(outline.count("降AI还原（"), 2)
+
+    def test_mixed_format_picks_dominant_run_not_bold_leadin(self) -> None:
+        mixed = ("<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">Pressure imbalance: </w:t></w:r>"
+                 "<w:r><w:t xml:space=\"preserve\">Check upper and lower manifolds when coverage drops across the board.</w:t></w:r></w:p>")
+        pure_bold_h2 = para("Inspection Checklist", "Heading2", bold=True)
+        src, dest = self.deliver / "mixed.docx", self.deliver / "mixed-out.docx"
+        make_docx(src, mixed + pure_bold_h2, link=False)
+        units = ra.original_units(src)
+        self.assertEqual(units[0]["rpr"], "")
+        self.assertTrue(units[0]["mixed_format"])
+        self.assertEqual(units[1]["rpr"], "<w:rPr><w:b/></w:rPr>")
+        ra.write_docx(src, units, {units[0]["id"]: "Inspect both spray banks whenever flow fluctuates.",
+                                    units[1]["id"]: "Inspection Checklist"}, dest)
+        xml, _, _ = ra.read_docx(dest)
+        self.assertIn("<w:r><w:t xml:space=\"preserve\">Inspect both spray banks whenever flow fluctuates.</w:t></w:r>", xml)
+        self.assertNotIn("<w:b/></w:rPr><w:t xml:space=\"preserve\">Inspect both spray banks", xml)
+        self.assertIn("<w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">Inspection Checklist", xml)
+
+    def test_docx_humanized_cleans_markdown_but_keeps_technical_asterisks(self) -> None:
+        doc = self.deliver / "md_hum.docx"
+        body = "".join(para(t) for t in [
+            "**Key point:** Check M3*18T and *critical* alignment.",
+            "* Replace worn nozzle",
+            "1. Verify 100 * 200 mm plate",
+            "See [product page](https://example.com) now.",
+            "2026. Keep this year prefix.",
+            "**Unclosed bold",
+        ])
+        make_docx(doc, body, link=False)
+        got = ra.humanized_units(doc)
+        self.assertEqual(got, [
+            "Key point: Check M3*18T and critical alignment.",
+            "Replace worn nozzle",
+            "Verify 100 * 200 mm plate",
+            "See product page now.",
+            "2026. Keep this year prefix.",
+            "Unclosed bold",
+        ])
+
+    def test_trailing_seo_metadata_table_is_preserved_untouched(self) -> None:
+        content_tbl = table([["Symptom", "Fix"], ["Clogged tip", "Clean orifice"]])
+        seo_tbl = table([
+            ["Meta Title", "PCB Etching Spray Nozzles Guide"],
+            ["Meta Description", "How to diagnose uneven spray coverage."],
+            ["URL Slug", "pcb-etching-spray-nozzles"],
+            ["Focus Keyword", "PCB etching spray nozzles"],
+        ])
+        orig_doc = self.deliver / "with_seo.docx"
+        hum_doc = self.deliver / "no_seo_hum.docx"
+        out_doc = self.deliver / "with_seo_out.docx"
+        make_docx(orig_doc, para("Spray Nozzles", "Heading1") + para("Keep upper and lower pressure matched.") + content_tbl + seo_tbl, link=False)
+        make_docx(hum_doc, para("Spray Nozzles") + para("Match upper and lower manifold pressure.") + para("Symptom") + para("Fix") + para("Clogged tip") + para("Clean orifice"), link=False)
+        units = ra.original_units(orig_doc)
+        self.assertNotIn("Meta Title", " ".join(u["text"] for u in units))
+        self.assertIn("Clogged tip", " ".join(u["text"] for u in units))
+        pairs = ra.align([u["text"] for u in units], ra.humanized_units(hum_doc))
+        self.assertEqual(pairs, [[i] for i in range(len(units))])
+        texts = {u["id"]: ("Match upper and lower manifold pressure." if "pressure matched" in u["text"] else u["text"]) for u in units}
+        ra.write_docx(orig_doc, units, texts, out_doc)
+        self.assertEqual(ra.docx_inventory(out_doc)["表格"], 2)
+        out_xml, _, _ = ra.read_docx(out_doc)
+        self.assertIn("pcb-etching-spray-nozzles", out_xml)
+        self.assertIn("Match upper and lower manifold pressure.", out_xml)
+
+    def test_tolerant_paths_brackets_search_ms_and_folders(self) -> None:
+        base = Path(self.tmp.name)
+        orig_dir = base / "启星源_1201_最终"
+        hum_dir = base / "启星源-重改"
+        orig_dir.mkdir()
+        hum_dir.mkdir()
+        en_orig = orig_dir / "PCB Spray Nozzles.docx"
+        zh_orig = orig_dir / "PCB 喷嘴中文版.docx"
+        make_docx(en_orig, ORIGINAL)
+        make_docx(zh_orig, para("中文喷嘴文章", "Heading1") + para("这是中文正文内容，用于区分中英文文件。"), link=False)
+        (orig_dir / "SEO.xlsx").write_bytes(b"fake xlsx")
+        (orig_dir / "~$PCB Spray Nozzles.docx").write_bytes(b"lock file")
+        en_hum = hum_dir / "humanized_en.docx"
+        make_docx(en_hum, HUMANIZED, link=False)
+
+        search_uri = f'search-ms:displayname=“桌面”中的搜索结果&crumb=location:{quote(str(hum_dir), safe="")}'
+        self.assertEqual(ra.clean_raw_path(f"<{orig_dir}>"), orig_dir.resolve())
+        self.assertEqual(ra.clean_raw_path(search_uri), hum_dir.resolve())
+
+        res = run("prepare", "--original", f"<{orig_dir}>", "--humanized", search_uri, "--vault", f"<{self.record.parents[2]}>")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout)
+        self.assertEqual(Path(out["original"]), en_orig.resolve())
+        self.assertEqual(Path(out["humanized"]), en_hum.resolve())
+
+        # Ambiguous folder with two English originals must fail cleanly listing both candidates
+        make_docx(orig_dir / "Another English Article.docx", para("Another Article", "Heading1") + para("Second English text."), link=False)
+        res_amb = run("prepare", "--original", str(orig_dir), "--humanized", str(en_hum), "--format-only")
+        self.assertNotEqual(res_amb.returncode, 0)
+        self.assertIn("PCB Spray Nozzles.docx", res_amb.stderr)
+        self.assertIn("Another English Article.docx", res_amb.stderr)
+
+    def test_format_only_mode_and_anchor_overrides(self) -> None:
+        img_body = ORIGINAL + f"<w:p>{DRAWING}</w:p>"
+        orig_img = self.deliver / "orig_img.docx"
+        hum_no_anchor = self.deliver / "hum_no_anchor.docx"
+        make_docx(orig_img, img_body)
+        hum_changed = "".join(para(t, bold=True) for t in [
+            "Widget Panels",
+            "It is not enough for a meeting room screen to look good; sharing must be quick and survive network changes.",
+            "Planning the network",
+            "Senders and receivers should all be on one local network, preferably over 5GHz.",
+            "The right size of display board will depend on the room.",
+            "Need", "Choice", "Many screens", "Up to 9 screens",
+            "Common questions",
+            "Is any preparation needed?",
+            "Yes. Macs will need several permissions before they first share.",
+        ])
+        make_docx(hum_no_anchor, hum_changed, link=False)
+
+        work_fo = self.deliver / "work_fo"
+        res = run("prepare", "--original", str(orig_img), "--humanized", str(hum_no_anchor), "--format-only", "--work", str(work_fo))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        decisions = json.loads((work_fo / "decisions.json").read_text(encoding="utf-8"))
+        plan = json.loads((work_fo / "plan.json").read_text(encoding="utf-8"))
+        link_uid = next(u["id"] for u in plan["units"] if u["links"])
+        for d in decisions.values():
+            d["status"] = "已核对"
+        decisions[link_uid]["anchor_overrides"] = {"widget panel": "display board"}
+        (work_fo / "decisions.json").write_text(json.dumps(decisions, ensure_ascii=False), encoding="utf-8")
+
+        res_b = run("build", "--work", str(work_fo))
+        self.assertEqual(res_b.returncode, 0, res_b.stderr)
+        out_docx = self.deliver / "hum_no_anchor-格式还原.docx"
+        self.assertTrue(out_docx.is_file())
+        self.assertEqual(ra.docx_inventory(out_docx), ra.docx_inventory(orig_img))
+        xml, rels, _ = ra.read_docx(out_docx)
+        self.assertIn('<w:hyperlink r:id="rId9"><w:r><w:rPr><w:b/><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">display board</w:t></w:r></w:hyperlink>', xml)
+        self.assertEqual(rels["rId9"], LINK)
+        report = (work_fo / "质量报告.md").read_text(encoding="utf-8")
+        self.assertIn("未做知识库资料包复核", report)
+        self.assertNotIn("❌", report)
+
+        res_f = run("finalize", "--work", str(work_fo), "--version", "minimal")
+        self.assertNotEqual(res_f.returncode, 0)
+        self.assertIn("format-only", res_f.stderr)
 
 
 if __name__ == "__main__":
