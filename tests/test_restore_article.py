@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from urllib.parse import quote
@@ -480,6 +481,54 @@ class RestoreTest(unittest.TestCase):
         report = (self.work / "质量报告.md").read_text(encoding="utf-8")
         self.assertIn("降AI保真度（正文，不含锁定标题） | ❌", report)
         self.assertIn(f"过度重写：{ids['Local projection requires the sender and receiver on the same LAN, and 5G Wi-Fi is recommended.']}", report)
+
+    def test_original_comments_survive_single_and_multi_paragraph(self) -> None:
+        p1 = ('<w:p><w:r><w:t xml:space="preserve">Check </w:t></w:r>'
+              '<w:commentRangeStart w:id="0"/>'
+              '<w:r><w:t xml:space="preserve">the K1 footprint</w:t></w:r>'
+              '<w:commentRangeEnd w:id="0"/>'
+              '<w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="0"/></w:r>'
+              '<w:r><w:t xml:space="preserve"> against the drawing.</w:t></w:r></w:p>')
+        p2 = ('<w:p><w:commentRangeStart w:id="1"/>'
+              '<w:r><w:t xml:space="preserve">Second paragraph starts a span.</w:t></w:r></w:p>')
+        p3 = ('<w:p><w:r><w:t xml:space="preserve">Third paragraph ends the span.</w:t></w:r>'
+              '<w:commentRangeEnd w:id="1"/>'
+              '<w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="1"/></w:r></w:p>')
+        src, dest = self.deliver / "comments.docx", self.deliver / "comments-out.docx"
+        make_docx(src, p1 + p2 + p3, link=False)
+        comments_xml = (f'<?xml version="1.0" encoding="UTF-8"?><w:comments {NS}>'
+                        '<w:comment w:id="0" w:author="Reviewer"><w:p><w:r><w:t>K12, K14</w:t></w:r></w:p></w:comment>'
+                        '<w:comment w:id="1" w:author="Reviewer"><w:p><w:r><w:t>Span check</w:t></w:r></w:p></w:comment>'
+                        '</w:comments>').encode("utf-8")
+        with zipfile.ZipFile(src, "a") as z:
+            z.writestr("word/comments.xml", comments_xml)
+
+        units = ra.original_units(src)
+        self.assertEqual(len(units), 3)
+        self.assertEqual(units[0]["comments"], 1)
+        self.assertEqual(units[2]["comments"], 1)
+        texts = {
+            units[0]["id"]: "Verify the K1 dimensions on the drawing.",
+            units[1]["id"]: "Paragraph two keeps the comment start.",
+            units[2]["id"]: "Paragraph three keeps the comment end.",
+        }
+        ra.write_docx(src, units, texts, dest)
+        self.assertEqual(ra.docx_inventory(dest), ra.docx_inventory(src))
+        self.assertEqual(ra.docx_inventory(dest)["批注"], 2)
+        xml, _, _ = ra.read_docx(dest)
+        ET.fromstring(xml)
+        self.assertIn('<w:commentRangeStart w:id="0"/>', xml)
+        self.assertIn('<w:commentRangeEnd w:id="0"/>', xml)
+        self.assertIn('<w:commentReference w:id="0"/>', xml)
+        self.assertIn('<w:commentRangeStart w:id="1"/>', xml)
+        self.assertIn('<w:commentRangeEnd w:id="1"/>', xml)
+        self.assertIn('<w:commentReference w:id="1"/>', xml)
+        self.assertLess(xml.index('<w:commentRangeStart w:id="0"/>'), xml.index("Verify the K1 dimensions"))
+        self.assertLess(xml.index("Verify the K1 dimensions"), xml.index('<w:commentRangeEnd w:id="0"/>'))
+        self.assertLess(xml.index('<w:commentRangeStart w:id="1"/>'), xml.index("Paragraph two keeps the comment start."))
+        self.assertLess(xml.index("Paragraph three keeps the comment end."), xml.index('<w:commentRangeEnd w:id="1"/>'))
+        with zipfile.ZipFile(dest) as z:
+            self.assertEqual(z.read("word/comments.xml"), comments_xml)
 
 
 if __name__ == "__main__":

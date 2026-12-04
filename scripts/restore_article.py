@@ -40,6 +40,9 @@ TEXT_RE = re.compile(r"(?s)<w:t(?:\s[^>]*)?>(.*?)</w:t>|<w:t(?:\s[^>]*)?/>|<w:(t
 TXBX_RE = re.compile(r"(?s)<w:txbxContent>.*?</w:txbxContent>")
 MEDIA_RE = re.compile(r"<w:(?:drawing|pict|object)\b")
 MASK_RE = re.compile("\x00TXBX(\\d+)\x00")
+COMMENT_START_RE = re.compile(r"(?s)<w:commentRangeStart\b[^>]*/>|<w:commentRangeStart\b[^>]*></w:commentRangeStart>")
+COMMENT_END_RE = re.compile(r"(?s)<w:commentRangeEnd\b[^>]*/>|<w:commentRangeEnd\b[^>]*></w:commentRangeEnd>")
+COMMENT_REF_RE = re.compile(r"<w:commentReference\b[^>]*/>|<w:commentReference\b[^>]*></w:commentReference>")
 META_KEY_RE = re.compile(
     r"^(?:meta\s*(?:title|description)|seo\s*(?:title|description|metadata|keywords?)|"
     r"(?:url\s*)?slug|permalink|canonical(?:\s*url)?|(?:focus|primary|secondary|target|main)\s*keywords?|"
@@ -95,8 +98,8 @@ def kind_of(style_name: str, p: str) -> str:
 
 
 def parse_paragraph(p: str, rels: dict[str, str]) -> dict[str, Any]:
-    """Text, links, and the non-text pieces (images, text boxes, bookmarks) that must survive the rewrite."""
-    text, links, rprs, link_rpr, before, after = [], [], [], {}, [], []
+    """Text, links, and the non-text pieces (images, text boxes, bookmarks, comments) that must survive the rewrite."""
+    text, links, rprs, link_rpr, before, after, comment_refs = [], [], [], {}, [], [], []
     rpr_weights: dict[str, int] = {}
     for m in PIECE_RE.finditer(p):
         piece = m.group(0)
@@ -117,6 +120,11 @@ def parse_paragraph(p: str, rels: dict[str, str]) -> dict[str, Any]:
             (after if "".join(text).strip() else before).append(piece)
             continue
         t = run_text(piece)
+        if COMMENT_REF_RE.search(piece):
+            if not t:
+                comment_refs.append(piece)
+                continue
+            comment_refs.extend(f"<w:r>{ref}</w:r>" for ref in COMMENT_REF_RE.findall(piece))
         if t:
             rp = re.search(r"(?s)<w:rPr>.*?</w:rPr>", piece)
             rpr_val = rp.group(0) if rp else ""
@@ -128,9 +136,9 @@ def parse_paragraph(p: str, rels: dict[str, str]) -> dict[str, Any]:
     dominant_rpr = max(rpr_weights, key=rpr_weights.get) if rpr_weights else (rprs[0] if rprs else "")
     return {"text": "".join(text), "links": links, "rpr": dominant_rpr,
             "link_rpr": link_rpr, "mixed_format": len(rpr_weights) > 1,
-            "keep_before": re.findall(r"<w:bookmarkStart\b[^>]*/>", p) + before,
-            "keep_after": after + re.findall(r"<w:bookmarkEnd\b[^>]*/>", p),
-            "media": len(MEDIA_RE.findall(p))}
+            "keep_before": re.findall(r"<w:bookmarkStart\b[^>]*/>", p) + COMMENT_START_RE.findall(p) + before,
+            "keep_after": after + COMMENT_END_RE.findall(p) + comment_refs + re.findall(r"<w:bookmarkEnd\b[^>]*/>", p),
+            "media": len(MEDIA_RE.findall(p)), "comments": len(comment_refs)}
 
 
 def read_docx(path: Path) -> tuple[str, dict[str, str], dict[str, str]]:
@@ -153,13 +161,13 @@ def read_docx(path: Path) -> tuple[str, dict[str, str], dict[str, str]]:
 
 
 def docx_inventory(path: Path) -> dict[str, int]:
-    """Images, text boxes, tables and links of a DOCX, to prove nothing was lost in the rewrite."""
+    """Images, text boxes, tables, comments and links of a DOCX, to prove nothing was lost in the rewrite."""
     xml, _, _ = read_docx(path)
     with zipfile.ZipFile(path) as z:
         media = sum(1 for n in z.namelist() if n.startswith("word/media/"))
     return {"图片": len(re.findall(r"<w:drawing\b|<w:pict\b", xml)), "媒体文件": media,
             "文本框": len(TXBX_RE.findall(xml)), "表格": len(re.findall(r"<w:tbl(?=[ >])", xml)),
-            "链接": xml.count("<w:hyperlink")}
+            "批注": len(COMMENT_REF_RE.findall(xml)), "链接": xml.count("<w:hyperlink")}
 
 
 def is_metadata_table(tbl_xml: str) -> bool:
@@ -667,6 +675,8 @@ def cmd_prepare(a: argparse.Namespace) -> int:
             flags.append("大纲锁定标题，沿用原文")
         if u["media"]:
             flags.append(f"本段含 {u['media']} 个图片/对象，原样保留")
+        if u.get("comments"):
+            flags.append(f"本段含 {u['comments']} 条原稿批注，原样保留")
         style = [] if is_locked else style_flags(htext, u["text"], convention, absolute, language) + term_flags(htext, u["text"], keywords)
         flags += style
         plan_units.append({"id": u["id"], "kind": u["kind"], "where": u["where"], "section": u["section"],
@@ -954,8 +964,8 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], results: dic
     locked = [u for u in plan["units"] if u.get("locked") and u["kind"] != "h1"]
     row("大纲 H2/H3 沿用原文", lambda r: mark(all(r["texts"][u["id"]] == u["original"] for u in locked), f"{len(locked)} 个"))
     row("结构（标题/列表/表格沿用原文）", lambda r: mark(True, f"{len(plan['units'])} 个单元"))
-    row("图片/文本框/表格与原文一致", lambda r: mark(all(r["inventory"][k] == inv0[k] for k in ("图片", "媒体文件", "文本框", "表格")),
-                                          "，".join(f"{k} {r['inventory'][k]}/{inv0[k]}" for k in ("图片", "媒体文件", "文本框", "表格"))))
+    row("图片/文本框/表格/批注与原文一致", lambda r: mark(all(r["inventory"].get(k, 0) == inv0.get(k, 0) for k in ("图片", "媒体文件", "文本框", "表格", "批注")),
+                                             "，".join(f"{k} {r['inventory'].get(k, 0)}/{inv0.get(k, 0)}" for k in ("图片", "媒体文件", "文本框", "表格", "批注"))))
     row("链接锚文本与目标", lambda r: mark(not r["problems"], f"{len(orig_links) - len(r['problems'])}/{len(orig_links)}"))
     row("链接不指向联系页", lambda r: mark(not any("contact" in l["target"].lower() for _, l in orig_links), "是"))
 
@@ -1037,9 +1047,9 @@ def format_only_quality_report(plan: dict[str, Any], decisions: dict[str, Any], 
 
     h1_ok = (result["texts"][plan["units"][0]["id"]] == plan["title"]) if (plan["units"] and plan["units"][0]["kind"] == "h1" and plan["title"]) else True
     h1_text = plan["title"] or "（无 H1）"
-    inv_keys = ("图片", "媒体文件", "文本框", "表格")
-    inv_ok = all(result["inventory"][k] == inv0[k] for k in inv_keys)
-    inv_summary = "，".join(f"{k} {result['inventory'][k]}/{inv0[k]}" for k in inv_keys)
+    inv_keys = ("图片", "媒体文件", "文本框", "表格", "批注")
+    inv_ok = all(result["inventory"].get(k, 0) == inv0.get(k, 0) for k in inv_keys)
+    inv_summary = "，".join(f"{k} {result['inventory'].get(k, 0)}/{inv0.get(k, 0)}" for k in inv_keys)
     link_summary = f"{len(orig_links) - len(result['problems'])}/{len(orig_links)}"
     no_contact = not any("contact" in l["target"].lower() for _, l in orig_links)
     links_header = "；".join(f"{l['anchor']} → {l['target']}" for _, l in orig_links) if orig_links else "无"
@@ -1060,7 +1070,7 @@ def format_only_quality_report(plan: dict[str, Any], decisions: dict[str, Any], 
         "| --- | --- |",
         f"| H1 = 原文标题 | {mark(h1_ok, h1_text)} |",
         f"| 结构（标题/列表/表格沿用原文） | {mark(True, unit_count)} |",
-        f"| 图片/文本框/表格与原文一致 | {mark(inv_ok, inv_summary)} |",
+        f"| 图片/文本框/表格/批注与原文一致 | {mark(inv_ok, inv_summary)} |",
         f"| 链接锚文本与目标 | {mark(not result['problems'], link_summary)} |",
         f"| 链接不指向联系页 | {mark(no_contact, no_contact_text)} |",
         f"| 词数 | ✅ {result['words']} |",
