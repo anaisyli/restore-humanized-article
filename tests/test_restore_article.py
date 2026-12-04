@@ -181,14 +181,15 @@ class RestoreTest(unittest.TestCase):
 
     def test_style_flags_absolute_wording_and_spelling(self) -> None:
         ref = "Brightness should be confirmed for each model, and authorization is needed."
-        self.assertEqual(ra.spelling_convention(ref), "US")
         flags = ra.style_flags("All models are guaranteed; authorisation and colour vary.", ref, "US")
         self.assertTrue(any("all models" in f.lower() for f in flags))
         self.assertTrue(any("guaranteed" in f for f in flags))
-        self.assertTrue(any("authorisation" in f and "colour" in f for f in flags))
+        self.assertFalse(any("拼写" in f for f in flags))
+        self.assertEqual(ra.style_flags("Authorisation, colour, organise, analysing, and analyses vary.", "", "US"), [])
+        self.assertEqual(ra.style_flags("Note however that this is not universally presumed for all projects.", "", "US"), [])
+        self.assertEqual(ra.style_flags("This is not always guaranteed.", "", "US"), [])
         self.assertEqual(ra.style_flags("All models share one resolution.", "All models share 4K.", "US"), [])
         self.assertEqual(ra.style_flags("Otherwise, the enterprise can advertise this.", "", "US"), [])
-        self.assertTrue(ra.style_flags("Check the color.", "", "UK"))
 
     def test_images_textboxes_and_localized_heading_styles_survive(self) -> None:
         body = ("<w:p><w:pPr><w:pStyle w:val=\"1\"/></w:pPr><w:r><w:t>Widget Panels for Meeting Rooms</w:t></w:r></w:p>"
@@ -454,6 +455,31 @@ class RestoreTest(unittest.TestCase):
         res_f = run("finalize", "--work", str(work_fo), "--version", "minimal")
         self.assertNotEqual(res_f.returncode, 0)
         self.assertIn("format-only", res_f.stderr)
+
+    @unittest.skipUnless(COMPILE, "compile-enterprise-knowledge/scripts/check_article.py not found")
+    def test_minimal_fidelity_gate_flags_overwritten_paragraphs(self) -> None:
+        self.prepare()
+        plan = json.loads((self.work / "plan.json").read_text(encoding="utf-8"))
+        ids = {u["original"]: u["id"] for u in plan["units"]}
+        decisions = json.loads((self.work / "decisions.json").read_text(encoding="utf-8"))
+        overwrites = {
+            "Local projection requires the sender and receiver on the same LAN, and 5G Wi-Fi is recommended.":
+                ("Connect both devices to one LAN segment with 5G Wi-Fi enabled for local projection.", "K1", False),
+            "Pick a widget panel that fits the room.":
+                ("Select an appropriately sized widget panel tailored to the room dimensions.", None, False),
+            "Nine-screen mode with 1509 activation": ("Nine-screen mode requires 1509 activation", "K2", True),
+            "Yes. Mac senders may need four permissions before the first share.":
+                ("Mac clients require four system permissions ahead of initial wireless sharing.", "K3", True),
+        }
+        for orig, (text, fid, fixed) in overwrites.items():
+            decisions[ids[orig]] = {"status": "已核对", "minimal": text, "fixed": fixed, "note": "rewrite",
+                                    "cites": [{"quote": text, "ids": [fid]}] if fid else []}
+        (self.work / "decisions.json").write_text(json.dumps(decisions, ensure_ascii=False), encoding="utf-8")
+        res = run("build", "--work", str(self.work))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        report = (self.work / "质量报告.md").read_text(encoding="utf-8")
+        self.assertIn("降AI保真度（正文，不含锁定标题） | ❌", report)
+        self.assertIn(f"过度重写：{ids['Local projection requires the sender and receiver on the same LAN, and 5G Wi-Fi is recommended.']}", report)
 
 
 if __name__ == "__main__":

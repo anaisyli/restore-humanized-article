@@ -350,7 +350,7 @@ def align(orig: list[str], hum: list[str]) -> list[list[int]]:
     return [sorted(p) for p in pairs]
 
 
-# ---------------------------------------------------------------- style reminders (absolute wording, UK/US spelling)
+# ---------------------------------------------------------------- style reminders (absolute wording)
 
 # Industry-neutral nouns a scope claim usually ranges over; each article adds the head nouns of its own keywords
 # (e.g. "panel", "valve", "kiosk", "fabric") so the check follows the product without hard-coding any industry.
@@ -377,36 +377,28 @@ def absolute_re(extra_nouns: list[str] | None = None) -> re.Pattern:
 
 
 ABSOLUTE_RE = absolute_re()
-
-# (UK pattern, US pattern); stems cover the -ise/-ize family, the rest are whole words.
-_ISE = r"(?:authori|organi|optimi|recogni|customi|prioriti|minimi|maximi|standardi|utili|synchroni|visuali|finali|initiali|categori|summari|apologi|capitali|personali|centrali|digiti|moderni|stabili|speciali)"
-SPELLING_PAIRS = [
-    (rf"\b{_ISE}s(?:e|ed|es|ing|ation|ations|er|ers)\b", rf"\b{_ISE}z(?:e|ed|es|ing|ation|ations|er|ers)\b"),
-    (r"\b(?:colour|behaviour|favour|honour|labour|neighbour|flavour|harbour|rumour|humour)(?:s|ed|ing|ite|ites|able)?\b",
-     r"\b(?:color|behavior|favor|honor|labor|neighbor|flavor|harbor|rumor|humor)(?:s|ed|ing|ite|ites|able)?\b"),
-    (r"\b(?:centre|fibre|litre|theatre|calibre)s?\b", r"\b(?:center|fiber|liter|theater|caliber)s?\b"),
-    (r"\b(?:analys(?:e|ed|es|ing)|catalogue[sd]?|programmes?|defence|licence[sd]?|grey|aluminium|tyres?|enquir(?:y|ies))\b",
-     r"\b(?:analyz(?:e|ed|es|ing)|catalog(?:s|ed)?|programs?|defense|license[sd]?|gray|aluminum|tires?|inquir(?:y|ies))\b"),
-    (r"\b(?:travell|modell|cancell|labell|signall|channell)(?:ed|ing|er|ers)\b", r"\b(?:travel|model|cancel|label|signal|channel)(?:ed|ing|er|ers)\b"),
-]
+NEGATION_PREFIX_RE = re.compile(
+    r"\b(?:not|never|no|neither|nor|without|hardly|rarely|seldom|cannot|can't|won't|don't|doesn't|isn't|aren't)\b(?:\s+\w+){0,4}\s*$",
+    re.I,
+)
 
 
 def spelling_convention(text: str) -> str:
-    uk = sum(len(re.findall(u, text, re.I)) for u, _ in SPELLING_PAIRS)
-    us = sum(len(re.findall(s, text, re.I)) for _, s in SPELLING_PAIRS)
-    return "UK" if uk > us else "US"
+    return "US"
 
 
-def style_flags(text: str, reference: str, convention: str, absolute: re.Pattern | None = None, language: str = "en") -> list[str]:
-    """Absolute wording not present in the reference text, and spellings off the article's convention (English only)."""
+def style_flags(text: str, reference: str, convention: str = "US", absolute: re.Pattern | None = None, language: str = "en") -> list[str]:
+    """Absolute wording not present in the reference text (English only; negated phrases are ignored)."""
     if not language.lower().startswith("en"):
         return []
     ref = re.sub(r"\s+", " ", reference.lower())
-    flags = [f"绝对范围词「{m.group(0)}」" for m in (absolute or ABSOLUTE_RE).finditer(text)
-             if re.sub(r"\s+", " ", m.group(0).lower()) not in ref]
-    wrong = [m.group(0) for uk, us in SPELLING_PAIRS for m in re.finditer(uk if convention == "US" else us, text, re.I)]
-    if wrong:
-        flags.append(f"{'英式' if convention == 'US' else '美式'}拼写「{'、'.join(dict.fromkeys(wrong))}」（原文为{'美式' if convention == 'US' else '英式'}）")
+    flags = []
+    for m in (absolute or ABSOLUTE_RE).finditer(text):
+        if re.sub(r"\s+", " ", m.group(0).lower()) in ref:
+            continue
+        if NEGATION_PREFIX_RE.search(text[max(0, m.start() - 40):m.start()]):
+            continue
+        flags.append(f"绝对范围词「{m.group(0)}」")
     return list(dict.fromkeys(flags))
 
 
@@ -656,7 +648,8 @@ def cmd_prepare(a: argparse.Namespace) -> int:
               ("- 模式：纯格式还原（`--format-only`，不做知识库核对与写作记录写回；若严格保留原句且锚文本被改写，可在 `decisions.json` 对应单元填 `\"anchor_overrides\": {\"原锚文本\": \"降AI现词组\"}`）"
                if format_only else f"- 写作记录：`{record}`"),
               f"- 锁定标题（H1 一律用它）：**{title}**" if title else "- 锁定标题：（未检测到 H1）", "",
-              "每个单元给出：原文、对齐到的降AI文字、原文引用的知识点（K/R 原文）。按 SKILL.md 第 3 步在 `decisions.json` 里逐条处理。", ""]
+              "每个单元给出：原文、对齐到的降AI文字、原文引用的知识点（K/R 原文）。按 SKILL.md 第 3 步在 `decisions.json` 里逐条处理。",
+              "**编辑铁律**：`minimal` 必须以「降AI」文字为底稿做最小词/从句级修改；若降AI事实无误，保留降AI原文不改、仅摘句写进 `cites` 并将 `fixed` 设为 `false`。", ""]
     for u, idx in zip(units, pairs):
         htext = " ".join(hum[j] for j in idx)
         cites = by_unit.get(u["id"], [])
@@ -916,6 +909,30 @@ def keep_ratio(plan: dict[str, Any], texts: dict[str, str]) -> float:
     return difflib.SequenceMatcher(None, hum.split(), new.split(), autojunk=False).ratio()
 
 
+def body_keep_ratio(plan: dict[str, Any], texts: dict[str, str]) -> float:
+    body_units = [u for u in plan["units"] if not u.get("locked") and u["humanized"].strip()]
+    if not body_units:
+        return keep_ratio(plan, texts)
+    hum = " ".join(u["humanized"] for u in body_units)
+    new = " ".join(texts[u["id"]] for u in body_units)
+    return difflib.SequenceMatcher(None, hum.split(), new.split(), autojunk=False).ratio()
+
+
+def overwritten_units(plan: dict[str, Any], decisions: dict[str, Any], texts: dict[str, str]) -> tuple[list[str], list[str]]:
+    hard_fails: list[str] = []
+    warnings: list[str] = []
+    for u in plan["units"]:
+        if u.get("locked") or len(u["humanized"].split()) < 12:
+            continue
+        r = difflib.SequenceMatcher(None, u["humanized"].split(), texts[u["id"]].split(), autojunk=False).ratio()
+        d = decisions.get(u["id"])
+        if not (d and d.get("fixed")) and r < 0.80:
+            hard_fails.append(f"{u['id']}（非知识修改却重写过度，与降AI重合度仅 {r:.0%}）")
+        elif (d and d.get("fixed")) and r < 0.55:
+            warnings.append(f"{u['id']}（知识修正改动偏大，与降AI重合度 {r:.0%}，建议仅改出错从句）")
+    return hard_fails, warnings
+
+
 def quality_report(plan: dict[str, Any], decisions: dict[str, Any], results: dict[str, Any]) -> str:
     rng = re.search(r"(\d{3,5})\s*[–~-]\s*(\d{3,5})\s*(?:英文)?(?:词|字|words?)", plan.get("constraints", ""), re.I)
     inv0 = plan.get("inventory") or docx_inventory(Path(plan["original"]))
@@ -971,17 +988,29 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], results: dic
         return lambda r: (lambda n: ("⚠ " if n else "✅ ") + f"{n} 处")(sum(1 for fs in r["style"].values() for f in fs if prefix in f))
     row("⚠ 丢失的术语/型号/数字（提醒）", count("丢了术语"))
     row("⚠ 新增绝对范围词（提醒）", count("绝对范围词"))
-    row(f"⚠ 拼写混用（原文{'美式' if convention == 'US' else '英式'}，提醒）", count("拼写"))
     row("与降AI版文字重合度", lambda r: f"{keep_ratio(plan, r['texts']):.0%}")
+    hard_fails, warnings = overwritten_units(plan, decisions, results["minimal"]["texts"])
+
+    def fidelity_cell(v: str, r: dict[str, Any]) -> str:
+        bk = body_keep_ratio(plan, r["texts"])
+        if v == "minimal":
+            detail = f"{bk:.0%}" + (f"（{len(hard_fails)} 段过度重写）" if hard_fails else "")
+            return mark(bk >= 0.70 and not hard_fails, detail)
+        return f"{bk:.0%}（已按 fixed 回原文）"
+
+    lines.append("| 降AI保真度（正文，不含锁定标题） | " + " | ".join(fidelity_cell(v, results[v]) for v in VERSIONS) + " |")
     lines += ["", "说明：重合度越高越接近降AI版（AI 率通常越低）；“整句回原文”版本把标记为 fixed 的单元整段换回原文。",
               "⚠ 各项只提醒不挡交付：丢失的术语指原文该段有、还原稿没有的型号/规格/缩写/专有名词/关键词（降AI常把专业术语换成近义词），"
               "确认是有意删去还是需要补回；绝对范围词指原文该段没有、还原稿里出现的 all models / always / guaranteed 等，"
-              "有资料支撑（如某系列全部型号同一分辨率）可保留，否则改回原文的限定说法；拼写按原文惯例统一；关键词次数少于原文时检查 SEO 是否受影响。",
+              "有资料支撑（如某系列全部型号同一分辨率）可保留，否则改回原文的限定说法；关键词次数少于原文时检查 SEO 是否受影响。",
               "check_article.py 只核对原话在不在、数字和编号对不对；句意是否走样以 decisions.json 的逐条核对为准。", ""]
     for v, label in VERSIONS.items():
         r = results[v]
         lines += [f"## {label}", "", f"- 文件：`{r['docx']}`", f"- 引用表：`引用表-{label}.md`；核对提示：`核对提示-{label}.md`；引用追溯：`引用追溯-{label}.md`"]
         lines += [f"- ❌ {p}" for p in r["problems"]]
+        if v == "minimal":
+            lines += [f"- ❌ 过度重写：{item}" for item in hard_fails]
+            lines += [f"- ⚠ 改动偏大：{item}" for item in warnings]
         unc = (r["check"].get("citations") or {}).get("uncovered") or []
         if unc:
             lines.append("- 未标引用的硬事实：" + "、".join(x["text"] for x in unc))
@@ -1019,7 +1048,6 @@ def format_only_quality_report(plan: dict[str, Any], decisions: dict[str, Any], 
         n = sum(1 for fs in style.values() for f in fs if prefix in f)
         return ("⚠ " if n else "✅ ") + f"{n} 处"
 
-    conv_label = "美式" if convention == "US" else "英式"
     unit_count = f"{len(plan['units'])} 个单元"
     no_contact_text = "是" if no_contact else "否"
     overlap_text = f"{keep_ratio(plan, result['texts']):.0%}"
@@ -1038,7 +1066,6 @@ def format_only_quality_report(plan: dict[str, Any], decisions: dict[str, Any], 
         f"| 词数 | ✅ {result['words']} |",
         f"| ⚠ 丢失的术语/型号/数字（提醒） | {count_cell('丢了术语')} |",
         f"| ⚠ 新增绝对范围词（提醒） | {count_cell('绝对范围词')} |",
-        f"| ⚠ 拼写混用（原文{conv_label}，提醒） | {count_cell('拼写')} |",
         f"| 与降AI版文字重合度 | {overlap_text} |",
         "",
         f"- 文件：`{result['docx']}`",
