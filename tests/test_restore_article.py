@@ -121,6 +121,7 @@ writing_skill: test-writer
 outline_status: 已确认
 status: 已交付
 title_or_topic: Widget Panels for Meeting Rooms
+keywords: [meeting room]
 constraints: 20–200 英文词
 ---
 
@@ -170,11 +171,18 @@ class RestoreTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def prepare(self) -> dict:
+    def prepare(self, *extra: str) -> dict:
         res = run("prepare", "--original", str(self.original), "--humanized", str(self.humanized),
-                  "--vault", str(self.record.parents[2]))
+                  "--vault", str(self.record.parents[2]), *extra)
         self.assertEqual(res.returncode, 0, res.stderr)
         return json.loads(res.stdout)
+
+    H1_FIX = "Widget Panels for a Meeting Room"
+
+    def fix_h1(self, plan: dict, decisions: dict) -> None:
+        """The humanized H1 dropped the outline keyword: only the keyword goes back in, not the original heading."""
+        h1 = next(u["id"] for u in plan["units"] if u["kind"] == "h1")
+        decisions[h1] = {"status": "已核对", "minimal": self.H1_FIX, "fixed": False, "note": "补关键词", "cites": []}
 
     def test_alignment_follows_order_despite_rewording(self) -> None:
         units = ra.original_units(self.original)
@@ -243,14 +251,48 @@ class RestoreTest(unittest.TestCase):
         decisions = json.loads((self.work / "decisions.json").read_text(encoding="utf-8"))
         plan = json.loads((self.work / "plan.json").read_text(encoding="utf-8"))
         by_text = {u["original"]: u for u in plan["units"]}
-        self.assertTrue(by_text["Network Planning"]["locked"])
-        self.assertFalse(by_text["Does the panel need setup?"]["locked"])
+        self.assertFalse(any(u["locked"] for u in plan["units"]))
+        self.assertTrue(by_text["Network Planning"]["outline"])
+        self.assertFalse(by_text["Does the panel need setup?"]["outline"])
         cited = {u["id"] for u in plan["units"] if u["old_cites"]}
         linked = {u["id"] for u in plan["units"] if u["links"]}
-        self.assertEqual(set(decisions), cited | linked)
+        h1 = by_text["Widget Panels for Meeting Rooms"]["id"]
+        self.assertEqual(set(decisions), cited | linked | {h1})
+        self.assertEqual(decisions[h1]["minimal"], "Widget Panels")
+        texts = ra.restored_texts(plan, {})["texts"]
+        self.assertEqual(texts[by_text["Network Planning"]["id"]], "Planning the network")
+        self.assertEqual(texts[by_text["FAQ"]["id"]], "Common questions")
         self.assertEqual(out["unplaced_old_cites"], 0)
         sheet = (self.work / "工作单.md").read_text(encoding="utf-8")
         self.assertIn("[K2] 九分屏限定 1509 激活版本。", sheet)
+        self.assertIn("标题丢了大纲关键词「meeting room」", sheet)
+
+    def test_lock_headings_option_keeps_old_behavior(self) -> None:
+        self.prepare("--lock-headings", "outline")
+        plan = json.loads((self.work / "plan.json").read_text(encoding="utf-8"))
+        by_text = {u["original"]: u for u in plan["units"]}
+        self.assertTrue(by_text["Widget Panels for Meeting Rooms"]["locked"])
+        self.assertTrue(by_text["Network Planning"]["locked"])
+        self.assertFalse(by_text["Does the panel need setup?"]["locked"])
+        texts = ra.restored_texts(plan, {})["texts"]
+        self.assertEqual(texts[by_text["Network Planning"]["id"]], "Network Planning")
+        self.assertEqual(texts[by_text["Widget Panels for Meeting Rooms"]["id"]], "Widget Panels for Meeting Rooms")
+
+    def test_source_mentions_and_sentence_changes(self) -> None:
+        self.assertTrue(ra.source_flags("There is no information in the pack about the packed size."))
+        self.assertTrue(ra.source_flags("These are highlighted within the overseas project checklist."))
+        self.assertEqual(ra.source_flags("The camp should check the power source before delivery."), [])
+        hum = ("There is no information in the pack about the packed size of the K1. "
+               "The base needs to be level, which is something the camp will have to sort out.")
+        restored = ("KUNGU has not yet confirmed the packed size of the K1. "
+                    "The base needs to be level, which is something the camp will have to sort out. "
+                    "Do not assume these are standard K1 fittings.")
+        dropped, added = ra.sentence_changes(hum, restored)
+        self.assertEqual(dropped, ["There is no information in the pack about the packed size of the K1."])
+        self.assertEqual(added, ["Do not assume these are standard K1 fittings."])
+        merged = ("There is no information yet about the packed size of the K1. "
+                  "The base needs to be level, which is something the camp will have to sort out, as the order states.")
+        self.assertEqual(ra.sentence_changes(hum, merged), ([], []))
 
     def test_build_refuses_pending_and_missing_anchor(self) -> None:
         self.prepare()
@@ -282,20 +324,23 @@ class RestoreTest(unittest.TestCase):
         for orig, (text, fid, fixed) in fixes.items():
             decisions[ids[orig]] = {"status": "已核对", "minimal": text, "fixed": fixed, "note": "test",
                                     "cites": [{"quote": text, "ids": [fid]}] if fid else []}
+        self.fix_h1(plan, decisions)
         (self.work / "decisions.json").write_text(json.dumps(decisions, ensure_ascii=False), encoding="utf-8")
         res = run("build", "--work", str(self.work))
         self.assertEqual(res.returncode, 0, res.stderr)
         report = (self.work / "质量报告.md").read_text(encoding="utf-8")
         self.assertNotIn("❌", report)
+        self.assertIn("标题保留降AI文字 | ✅", report)
+        self.assertIn("标题保留大纲关键词 | ✅", report)
 
         out = self.deliver / "humanized-还原.docx"
         self.assertTrue(out.is_file())
         self.assertFalse((self.deliver / "humanized-还原-整句回原文.docx").exists())
         xml, rels, _ = ra.read_docx(out)
-        self.assertIn("Widget Panels for Meeting Rooms", xml)
-        self.assertIn('<w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t xml:space="preserve">Network Planning', xml)
-        self.assertIn('<w:t xml:space="preserve">FAQ</w:t>', xml)
-        self.assertNotIn("Common questions", xml)
+        self.assertIn(self.H1_FIX, xml)
+        self.assertIn('<w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t xml:space="preserve">Planning the network', xml)
+        self.assertIn('<w:t xml:space="preserve">Common questions</w:t>', xml)
+        self.assertNotIn("Network Planning", xml)
         self.assertIn("Is any preparation needed?", xml)
         self.assertIn('<w:hyperlink r:id="rId9">', xml)
         self.assertEqual(rels["rId9"], LINK)
@@ -481,12 +526,15 @@ class RestoreTest(unittest.TestCase):
         for orig, (text, fid, fixed) in overwrites.items():
             decisions[ids[orig]] = {"status": "已核对", "minimal": text, "fixed": fixed, "note": "rewrite",
                                     "cites": [{"quote": text, "ids": [fid]}] if fid else []}
+        h1 = next(u["id"] for u in plan["units"] if u["kind"] == "h1")
+        decisions[h1] = {"status": "已核对", "minimal": "Widget Panels for Meeting Rooms", "fixed": False, "note": "", "cites": []}
         (self.work / "decisions.json").write_text(json.dumps(decisions, ensure_ascii=False), encoding="utf-8")
         res = run("build", "--work", str(self.work))
         self.assertEqual(res.returncode, 0, res.stderr)
         report = (self.work / "质量报告.md").read_text(encoding="utf-8")
         self.assertIn("降AI保真度（正文，不含锁定标题） | ❌", report)
         self.assertIn(f"过度重写：{ids['Local projection requires the sender and receiver on the same LAN, and 5G Wi-Fi is recommended.']}", report)
+        self.assertIn(f"整句回滚成原文：{h1}", report)
         _, warns = ra.overwritten_units(
             {"units": [{"id": "U99", "locked": False, "humanized": "word " * 13}]},
             {"U99": {"fixed": True}},

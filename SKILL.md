@@ -31,7 +31,7 @@ description: 降AI（Phrasly、CleverHumanizer 等改写工具）之后的文章
 
 ### 1. 确认输入
 
-需要：原文 DOCX（写作 Skill 交付的那份）、降AI稿（DOCX，或 `.txt`/`.md` 纯文本，或用户直接粘在聊天框里的降AI长文本）、知识库路径或写作记录目录。用户实际可能传入带 `< >`/引号的路径、文件夹路径（含中英文多份稿件或 Excel/图片）或 Windows 搜索框复制的 `search-ms:` 地址，脚本会自动清洗并按语言/文件名匹配对应文件；只有同一文件夹里存在多份无法区分的同语言稿件时再请用户确认。**如果用户没有传文件，而是直接在对话框里粘贴了降AI长文本**：AI 必须先将粘贴正文**逐字原样**（UTF-8、保留段落换行，严禁删改、缩写或漏行）落盘为 `<原文所在目录>/<原文名>-降AI.txt`（若落盘到过程目录，则 `build` 时必须显式传 `--out-dir <原文所在目录>`，防止成品 DOCX 掉进临时目录），同时检查段落换行未丢失、文末未疑似被聊天框截断，再把该 `.txt` 路径传给 `restore_article.py prepare --humanized`，绝不允许因此绕开脚本。标题可能被降AI改得面目全非，**以 `大纲.md` 的 `title_or_topic` 为准**；脚本用原文 H1 在 `10_写作记录/*/大纲.md` 里反查记录，查不到或多于一个时让用户指定 `--record`（若确实没有写作记录或用户只要纯格式还原，在 `prepare` 加 `--format-only`）。
+需要：原文 DOCX（写作 Skill 交付的那份）、降AI稿（DOCX，或 `.txt`/`.md` 纯文本，或用户直接粘在聊天框里的降AI长文本）、知识库路径或写作记录目录。用户实际可能传入带 `< >`/引号的路径、文件夹路径（含中英文多份稿件或 Excel/图片）或 Windows 搜索框复制的 `search-ms:` 地址，脚本会自动清洗并按语言/文件名匹配对应文件；只有同一文件夹里存在多份无法区分的同语言稿件时再请用户确认。**如果用户没有传文件，而是直接在对话框里粘贴了降AI长文本**：AI 必须先将粘贴正文**逐字原样**（UTF-8、保留段落换行，严禁删改、缩写或漏行）落盘为 `<原文所在目录>/<原文名>-降AI.txt`（若落盘到过程目录，则 `build` 时必须显式传 `--out-dir <原文所在目录>`，防止成品 DOCX 掉进临时目录），同时检查段落换行未丢失、文末未疑似被聊天框截断，再把该 `.txt` 路径传给 `restore_article.py prepare --humanized`，绝不允许因此绕开脚本。标题可能被降AI改得面目全非，找记录时以原文 H1 / `大纲.md` 的 `title_or_topic` 为准（交付稿标题仍默认保留降AI文字，见第 2 步）；脚本用原文 H1 在 `10_写作记录/*/大纲.md` 里反查记录，查不到或多于一个时让用户指定 `--record`（若确实没有写作记录或用户只要纯格式还原，在 `prepare` 加 `--format-only`）。
 
 ### 2. prepare：对齐与工作单
 
@@ -42,13 +42,13 @@ python scripts/restore_article.py prepare --original "<原文.docx>" --humanized
 
 生成 `<写作记录>/降AI还原/<降AI文件名>/`：
 
-- `工作单.md`：原文逐单元（段落、列表项、表格单元格、标题）对齐到的降AI文字，以及该单元原引用的 K#/R# **资料原文**；标出“没对上 / 对上多段 / 含链接 / 含图片 / 大纲锁定标题 / 丢了术语或数字 / 新增绝对范围词”。
+- `工作单.md`：原文逐单元（段落、列表项、表格单元格、标题）对齐到的降AI文字，以及该单元原引用的 K#/R# **资料原文**；标出“没对上 / 对上多段 / 含链接 / 含图片 / 大纲标题 / 标题丢了大纲关键词 / 丢了术语或数字 / 新增绝对范围词 / 提到资料或来源”。
 - `decisions.json`：需要你逐条决定的单元（有原引用、含链接、降AI里缺失的、被上述自动检查标出的），预填降AI文字，`status: 待处理`。
 - `plan.json`：脚本内部用，不要手改。
 
 已有 `decisions.json` 时不会覆盖，确要重来加 `--force`。原引用表取自 `_原文版/`（finalize 过）或记录目录本身。
 
-自动规则：H1 一律用锁定标题；`大纲.md ## 大纲` 里列出的 H2/H3（含 FAQ）沿用原文（保结构和关键词）；FAQ 问句和大纲外的小标题保留降AI文字。
+自动规则（标题）：**默认所有标题（H1、`大纲.md ## 大纲` 列出的 H2/H3、FAQ 问句、大纲外小标题）都保留降AI文字**，只沿用原文的标题样式和层级。原文标题含 `大纲.md` `keywords` 里的关键词、而降AI标题丢了时，该标题进入 `decisions.json`（标“标题丢了大纲关键词”），只在降AI标题里补回关键词，其余措辞不动，**严禁整句换回原文标题**——写作 Skill 的大纲标题多是祈使句模板（“Start with …”“Check whether …”“Make a go/no-go decision …”），整句回滚会让 AI 率大幅回升。确需锁定（SEO/记录对账要求标题与大纲一致）时，`prepare` 显式加 `--lock-headings h1`（只锁 H1 = `title_or_topic`）或 `--lock-headings outline`（H1 + 大纲 H2/H3 沿用原文，旧行为）。
 
 ### 3. 逐条核对并填写 decisions.json（核心，AI 判断）
 
@@ -59,6 +59,8 @@ python scripts/restore_article.py prepare --original "<原文.docx>" --humanized
    - 能改一个词就不改从句，能改从句就不改整句；**严禁顺手重写未出错的句子、润色成 AI 腔或抄回原文**。
    - **严禁同义词回滚**：降AI工具靠把高频词和模板句式换成低频同义表达来降AI（如 `unloading ↔ discharge`、`lifting ↔ hoisting`、`confirmed ↔ validated`、`preliminary ↔ early`、`Only when ... ↔ Confirm ... before ...`），换回原文措辞会让 AI 率大幅反弹。**只要不改变事实边界、不改错型号/规格/材质/标准，一律保留降AI原词和原句式**。
    - **不要把原文里本没写的资料包长句在还原阶段新塞进正文**：只在降AI确实说错或漏关键限定时，补最小限定词/短语。
+   - **提到资料/来源的降AI句不删，改写成中性事实句**：降AI稿常出现 “There is no information in the pack …”“These are highlighted within the overseas project checklist …”“Note however that this is not universally presumed …” 这类笨拙句。正文不能提资料包/来源，但**严禁整句删除**（删掉笨拙句会让全文变顺、AI 率回升）：用该句自己的词和别扭语序改成中性事实陈述，如 “There is no information in the pack about the K1's packed size and weight” → “KUNGU has not yet confirmed the packed size and weight of the K1”；“These are highlighted within the overseas project checklist” → “These are highlighted as items to check for overseas projects”。
+   - **补限定条件必须借用降AI句已有的词和结构**：把限定词/从句并进原句（如在原句末加 “…, depending on the order” 或改动词 “will” → “may”），**不要另起独立的短祈使句或模板句**（如 “Do not assume these are standard K1 fittings.”“Responsibilities will differ depending on the order.”），也不要随手加 “as agreed” 这类干净的套话。
    - **降AI只是同义换词且事实和限定条件都完整时，一字不改保留降AI原文**，只从降AI原文摘句填入 `cites`，`fixed` 保持 `false`。
    - 确实有问题时，只在降AI句子上做最小修改：改正错误、补回限定条件（版本/型号范围、平台或材质、适用工况、前提条件、数量、条件语气）、换回原文的专业术语和型号、把原文链接的**锚文本原样**自然写进句子（脚本按锚文本自动挂回原链接，找不到会报错）；降AI里缺失的单元用降AI语气重写一句；只有个别段落被降AI改得完全无法局部修补时，才在 `minimal` 里对该单段回退原句并在 `note` 注明。不加资料包没有的新事实。
 3. **`fixed`**：只有确实出现事实说反、范围扩大、丢关键限定、专业型号/材质错换或无条件承诺语气时才设 `true`（用于质量报告的保真度阈值统计，单段尽量保持 `≥ 75%` 重合度）。只是挂链接、不改知识就保持 `false`。
@@ -66,10 +68,12 @@ python scripts/restore_article.py prepare --original "<原文.docx>" --humanized
 5. **`note`**：一句中文理由（如“K12：只覆盖 DN50–DN300，降AI写成 all sizes”“K31：PTFE 被换成 Teflon，换回”）。
 6. `status` 改为 `已核对`。
 
-prepare 已自动把两类降AI常见问题标进工作单并列入 decisions：
+prepare 已自动把以下降AI常见问题标进工作单并列入 decisions：
 
 - **丢了术语/数字**：原文该段有、降AI没有的型号、规格、带数字的参数、缩写、专有名词和 `大纲.md` 关键词。逐个判断：被换成近义词或删掉的专业术语一律换回；只是同义改写（如 LAN ↔ local network）可以保留。
 - **新增绝对范围词**：原文该段没有的 all/every/any + 产品类名词（通用名词加上本篇关键词的中心词，如 valves、kiosks、panels）、always / never / guaranteed / 100% 等（否定句不报）。有资料支撑可保留（在 note 写依据），否则改回原文的限定说法。
+- **标题丢了大纲关键词**：只在降AI标题里补回关键词（可调整一两个词让语法通顺），其余保留降AI措辞。
+- **提到资料/来源**：降AI句里出现 in the pack / no information / within the … checklist / not specified in the … 等。按上面规则用原词改写成中性事实句，不删。
 - 不强制统一英式/美式拼写（如 `analyse` vs `analyze`），避免因改拼写诱发过度重写；仅在原词引发歧义时再改。
 
 还要扫一遍**不在 decisions 里的单元**：降AI可能引入新数字、单位或更确定的语气（“will”“ensures”）。需要改的，照同样字段在 `decisions.json` 里新增该单元（键为单元编号）。
@@ -86,7 +90,7 @@ python scripts/restore_article.py build --work "<写作记录>/降AI还原/<降A
 
 过程目录里写：`引用表.md`、`引用追溯.md`、`核对提示.md`、`质量报告.md`、`修改说明.md`（相对降AI稿改了哪些单元、为什么）。
 
-**质量闸门**（`质量报告.md`）：H1 = 锁定标题；大纲 H2/H3 沿用原文；图片、媒体文件、文本框、表格、批注数量与原文一致；链接数量、锚文本、目标与原文一致且不指向联系页；引用表全部通过；硬事实覆盖 100%；没有“资料包里没有 / 口径避坑 / 竞品”；原文知识点编号无丢失；词数在 `大纲.md` constraints 范围内；**降AI保真度（正文与降AI重合度 ≥ 85%，非知识修改段 ≥ 85%；知识修正段 < 75% 会标 ⚠ 提醒检查同义词回滚）**。另给“与降AI版文字重合度”（越高越接近降AI稿），以及 ⚠ 提醒（不挡交付，逐条看完再交）：关键词出现次数（还原/原文）、丢失的术语/型号/数字、新增绝对范围词。
+**质量闸门**（`质量报告.md`）：标题保留降AI文字（整句回滚成原文标题为 ❌；用 `--lock-headings` 时改为检查锁定标题）；原文标题里的大纲关键词在还原标题里都还在；图片、媒体文件、文本框、表格、批注数量与原文一致；链接数量、锚文本、目标与原文一致且不指向联系页；引用表全部通过；硬事实覆盖 100%；没有“资料包里没有 / 口径避坑 / 竞品”；原文知识点编号无丢失；词数在 `大纲.md` constraints 范围内；**降AI保真度（正文与降AI重合度 ≥ 85%，非知识修改段 ≥ 85%；知识修正段 < 75% 会标 ⚠ 提醒检查同义词回滚）**。另给“与降AI版文字重合度”（越高越接近降AI稿），以及 ⚠ 提醒（不挡交付，逐条看完再交）：关键词出现次数（还原/原文）、丢失的术语/型号/数字、新增绝对范围词、正文仍提到资料/来源、整句删掉的降AI句（应改写保留）、新增独立短句/模板句（限定条件应并进原句）。
 
 有 ❌ 就回到第 3 步改 `decisions.json` 再 build，直到除词数外全部通过；词数超出或丢失编号确属有意（如降AI删掉的冗余句），在汇报里说明。
 

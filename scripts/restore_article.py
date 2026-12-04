@@ -419,6 +419,50 @@ def term_flags(text: str, reference: str, keywords: list[str]) -> list[str]:
     return [f"丢了术语/数字「{'、'.join(lost)}」"] if lost else []
 
 
+HEADING_KINDS = {"h1", "h2", "h3"}
+
+
+def heading_lost_keywords(text: str, reference: str, keywords: list[str]) -> list[str]:
+    """Outline keywords the original heading carried but the (humanized) heading dropped."""
+    loose = lambda s: norm(s).replace("-", "")
+    return [k for k in dict.fromkeys(keywords) if loose(k) in loose(reference) and loose(k) not in loose(text)]
+
+
+def heading_flags(text: str, reference: str, keywords: list[str]) -> list[str]:
+    lost = heading_lost_keywords(text, reference, keywords)
+    return [f"标题丢了大纲关键词「{'、'.join(lost)}」：只在降AI标题里补回关键词，其余保留降AI措辞"] if lost else []
+
+
+# Humanized sentences that talk about the material itself ("There is no information in the pack...").
+SOURCE_RE = re.compile(
+    r"\b(?:knowledge\s+(?:pack|base)|(?:the|this|our)\s+pack|source\s+(?:material|document)s?|no\s+information"
+    r"|(?:in|within|from|per)\s+the\s+(?:[\w-]+\s+){0,3}(?:pack|checklist|sources?|materials|documents?|records?)"
+    r"|not\s+(?:mentioned|specified|stated|listed|covered|given|provided)\s+(?:in|by)\s+the)\b", re.I)
+
+
+def source_flags(text: str) -> list[str]:
+    hits = list(dict.fromkeys(m.group(0) for m in SOURCE_RE.finditer(text)))
+    return ([f"提到资料/来源「{'、'.join(hits)}」：用降AI原词改写成中性事实句（如 KUNGU has not yet confirmed ...），不要整句删除"]
+            if hits else [])
+
+
+def split_sentences(text: str) -> list[str]:
+    return [s.strip() for s in re.split(r"(?<=[.!?;])\s+", text) if s.strip()]
+
+
+def _sent_sim(a: str, b: str) -> float:
+    return difflib.SequenceMatcher(None, a.lower().split(), b.lower().split(), autojunk=False).ratio()
+
+
+def sentence_changes(humanized: str, restored: str, short: int = 10) -> tuple[list[str], list[str]]:
+    """(humanized sentences dropped outright, new short standalone sentences not built on a humanized sentence)."""
+    hs, rs = split_sentences(humanized), split_sentences(restored)
+    dropped = [h for h in hs if len(h.split()) >= 4 and not any(_sent_sim(h, r) >= 0.5 for r in rs)]
+    added = [r for r in rs if len(r.split()) <= short and not any(_sent_sim(r, h) >= 0.5 for h in hs)
+             and not any(norm(r) in norm(h) for h in hs)]
+    return dropped, added
+
+
 # ---------------------------------------------------------------- record (10_写作记录)
 
 def norm(s: str) -> str:
@@ -611,7 +655,7 @@ def cmd_prepare(a: argparse.Namespace) -> int:
         record = None
         fields: dict[str, str] = {}
         title = h1
-        locked: set[str] = set()
+        outline_set: set[str] = set()
         old_rows: list[tuple[str, list[str]]] = []
         facts: dict[str, dict[str, Any]] = {}
         keywords: list[str] = []
@@ -626,7 +670,7 @@ def cmd_prepare(a: argparse.Namespace) -> int:
         outline_text = (record / "大纲.md").read_text(encoding="utf-8")
         fields = parse_front(outline_text)
         title = fields.get("title_or_topic") or h1
-        locked = outline_headings(outline_text)
+        outline_set = outline_headings(outline_text)
         old_rows = parse_citations(original_records(record) / "引用表.md")
         facts = load_facts(record)
         keywords = parse_list(fields.get("keywords", ""))
@@ -647,6 +691,7 @@ def cmd_prepare(a: argparse.Namespace) -> int:
         raise SystemExit(f"{work} 已有 decisions.json；要重新开始请加 --force（会覆盖已填写的决定）。")
     work.mkdir(parents=True, exist_ok=True)
 
+    lock_mode = getattr(a, "lock_headings", None) or "none"
     convention = spelling_convention(" ".join(u["text"] for u in units))
     absolute = absolute_re(keyword_nouns(keywords))
     plan_units, decisions, sheet = [], {}, []
@@ -654,11 +699,15 @@ def cmd_prepare(a: argparse.Namespace) -> int:
               f"- 原文：`{original}`", f"- 降AI版：`{humanized}`",
               ("- 模式：纯格式还原（`--format-only`，不做知识库核对与写作记录写回；若严格保留原句且锚文本被改写，可在 `decisions.json` 对应单元填 `\"anchor_overrides\": {\"原锚文本\": \"降AI现词组\"}`）"
                if format_only else f"- 写作记录：`{record}`"),
-              f"- 锁定标题（H1 一律用它）：**{title}**" if title else "- 锁定标题：（未检测到 H1）", "",
+              (f"- 标题：默认保留降AI标题文字（H1 与大纲 H2/H3 都不回滚原文），只在降AI标题丢了大纲关键词时补回关键词；大纲标题：**{title or '（未检测到 H1）'}**"
+               if lock_mode == "none" else
+               f"- 标题锁定（`--lock-headings {lock_mode}`）：H1 = **{title}**" + ("；大纲 H2/H3 沿用原文" if lock_mode == "outline" else "")), "",
               "每个单元给出：原文、对齐到的降AI文字、原文引用的知识点（K/R 原文）。按 SKILL.md 第 3 步在 `decisions.json` 里逐条处理。",
               "**编辑铁律**：`minimal` 必须以「降AI」文字为底稿做词/短语级微调（目标正文重合度 ≥ 85%）。"
               "**严禁同义词回滚**（如把降AI的 discharge/hoisting/validated/early 换回原文的 unloading/lifting/confirmed/preliminary，或把降AI句式改回原文祈使句）；"
-              "只要未改变事实边界、未改错型号/规格/材质/标准，一字不改保留降AI原文，仅摘句写进 `cites` 并将 `fixed` 设为 `false`。", ""]
+              "只要未改变事实边界、未改错型号/规格/材质/标准，一字不改保留降AI原文，仅摘句写进 `cites` 并将 `fixed` 设为 `false`。",
+              "**提到资料/来源的降AI句**（如 There is no information in the pack...）不要整句删除，用该句原词改写成中性事实句（如 KUNGU has not yet confirmed ...），保留降AI的笨拙语感。",
+              "**补限定条件**必须借用该降AI句里已有的词和结构并进原句，不要另起独立的祈使/模板短句（如 Do not assume ... / Responsibilities will differ ...）。", ""]
     for u, idx in zip(units, pairs):
         htext = " ".join(hum[j] for j in idx)
         cites = by_unit.get(u["id"], [])
@@ -671,17 +720,27 @@ def cmd_prepare(a: argparse.Namespace) -> int:
             flags.append("含链接：" + "、".join(f"「{l['anchor']}」" for l in u["links"]))
         if u["mixed_format"]:
             flags.append("原文本段有多种字体格式，还原后统一成该段主体格式")
-        is_locked = (u["kind"] == "h1" and bool(title)) or (not format_only and u["kind"] in {"h2", "h3"} and norm(u["text"]) in locked)
-        if is_locked and u["kind"] != "h1":
-            flags.append("大纲锁定标题，沿用原文")
+        in_outline = not format_only and u["kind"] in {"h2", "h3"} and norm(u["text"]) in outline_set
+        is_locked = ((u["kind"] == "h1" and bool(title) and lock_mode in {"h1", "outline"})
+                     or (in_outline and lock_mode == "outline"))
+        if is_locked:
+            flags.append("锁定标题，沿用" + ("大纲标题" if u["kind"] == "h1" else "原文"))
+        elif in_outline or (u["kind"] == "h1" and not format_only):
+            flags.append("大纲标题：保留降AI标题文字")
         if u["media"]:
             flags.append(f"本段含 {u['media']} 个图片/对象，原样保留")
         if u.get("comments"):
             flags.append(f"本段含 {u['comments']} 条原稿批注，原样保留")
-        style = [] if is_locked else style_flags(htext, u["text"], convention, absolute, language) + term_flags(htext, u["text"], keywords)
+        if is_locked:
+            style = []
+        elif u["kind"] in HEADING_KINDS:
+            style = style_flags(htext, u["text"], convention, absolute, language) + heading_flags(htext, u["text"], keywords)
+        else:
+            style = (style_flags(htext, u["text"], convention, absolute, language) + term_flags(htext, u["text"], keywords)
+                     + source_flags(htext))
         flags += style
         plan_units.append({"id": u["id"], "kind": u["kind"], "where": u["where"], "section": u["section"],
-                           "original": u["text"], "humanized": htext, "humanized_index": idx, "locked": is_locked,
+                           "original": u["text"], "humanized": htext, "humanized_index": idx, "locked": is_locked, "outline": in_outline,
                            "links": u["links"], "media": u["media"], "old_cites": [{"quote": q, "ids": ids} for q, ids in cites]})
         need_decision = (not is_locked and (not idx or len(idx) > 1 or u["links"])) if format_only else (not is_locked and (cites or not idx or u["links"] or style))
         if need_decision:
@@ -703,6 +762,7 @@ def cmd_prepare(a: argparse.Namespace) -> int:
         print("警告：没有任何段落对上，确认两个文件是同一篇文章。", file=sys.stderr)
 
     meta = {"original": str(original), "humanized": str(humanized), "record": str(record) if record else "", "format_only": format_only,
+            "lock_headings": lock_mode,
             "title": title, "vault": fields.get("vault", ""), "constraints": fields.get("constraints", ""), "spelling": convention,
             "keywords": keywords, "language": language, "inventory": docx_inventory(original),
             "created": datetime.now().isoformat(timespec="seconds"), "units": plan_units,
@@ -759,10 +819,8 @@ def restored_texts(plan: dict[str, Any], decisions: dict[str, Any]) -> dict[str,
     texts, rows = {}, []
     for u in plan["units"]:
         d = decisions.get(u["id"])
-        if u["kind"] == "h1":
-            texts[u["id"]] = plan["title"]
-        elif u.get("locked"):
-            texts[u["id"]] = u["original"]
+        if u.get("locked"):
+            texts[u["id"]] = plan["title"] if u["kind"] == "h1" and plan.get("title") else u["original"]
         elif d:
             texts[u["id"]] = d.get("minimal") or u["humanized"] or u["original"]
         else:
@@ -953,9 +1011,7 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], result: dict
     def mark(ok: bool, text: str) -> str:
         return ("✅ " if ok else "❌ ") + text
 
-    row("H1 = 锁定标题", mark(result["texts"][plan["units"][0]["id"]] == plan["title"] if plan["units"] and plan["units"][0]["kind"] == "h1" else False, plan["title"]))
-    locked = [u for u in plan["units"] if u.get("locked") and u["kind"] != "h1"]
-    row("大纲 H2/H3 沿用原文", mark(all(result["texts"][u["id"]] == u["original"] for u in locked), f"{len(locked)} 个"))
+    heading_rows(plan, result["texts"], keywords, row, mark)
     row("结构（标题/列表/表格沿用原文）", mark(True, f"{len(plan['units'])} 个单元"))
     row("图片/文本框/表格/批注与原文一致", mark(all(result["inventory"].get(k, 0) == inv0.get(k, 0) for k in ("图片", "媒体文件", "文本框", "表格", "批注")),
                                              "，".join(f"{k} {result['inventory'].get(k, 0)}/{inv0.get(k, 0)}" for k in ("图片", "媒体文件", "文本框", "表格", "批注"))))
@@ -989,6 +1045,20 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], result: dict
 
     row("⚠ 丢失的术语/型号/数字（提醒）", count_label("丢了术语"))
     row("⚠ 新增绝对范围词（提醒）", count_label("绝对范围词"))
+    sources = {u["id"]: f for u in plan["units"] if not u.get("locked") and u["kind"] not in HEADING_KINDS
+               for f in [source_flags(result["texts"][u["id"]])] if f}
+    row("⚠ 正文仍提到资料/来源（提醒）", ("⚠ " if sources else "✅ ") + f"{len(sources)} 处")
+    sent = {}
+    for u in plan["units"]:
+        if u.get("locked") or u["kind"] in HEADING_KINDS or not u["humanized"].strip():
+            continue
+        dropped, added = sentence_changes(u["humanized"], result["texts"][u["id"]])
+        if dropped or added:
+            sent[u["id"]] = (dropped, added)
+    n_drop = sum(len(d) for d, _ in sent.values())
+    n_add = sum(len(a) for _, a in sent.values())
+    row("⚠ 整句删掉的降AI句（提醒）", ("⚠ " if n_drop else "✅ ") + f"{n_drop} 句")
+    row("⚠ 新增独立短句/模板句（提醒）", ("⚠ " if n_add else "✅ ") + f"{n_add} 句")
     row("与降AI版文字重合度", f"{keep_ratio(plan, result['texts']):.0%}")
     hard_fails, warnings = overwritten_units(plan, decisions, result["texts"])
     bk = body_keep_ratio(plan, result["texts"])
@@ -999,6 +1069,8 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], result: dict
               "⚠ 各项只提醒不挡交付：丢失的术语指原文该段有、还原稿没有的型号/规格/缩写/专有名词/关键词（降AI常把专业术语换成近义词），"
               "确认是有意删去还是需要补回；绝对范围词指原文该段没有、还原稿里出现的 all models / always / guaranteed 等，"
               "有资料支撑（如某系列全部型号同一分辨率）可保留，否则改回原文的限定说法；关键词次数少于原文时检查 SEO 是否受影响。",
+              "整句删掉的降AI句：若是提到资料/来源的句子，应用原词改写成中性事实句保留，而不是删掉（删掉笨拙句会让文字变顺、AI 率回升）；"
+              "新增独立短句：限定条件应借降AI句已有的词并入原句，不要另起 Do not assume ... 之类模板句。",
               "check_article.py 只核对原话在不在、数字和编号对不对；句意是否走样以 decisions.json 的逐条核对为准。", ""]
     long_body = [u for u in plan["units"] if not u.get("locked") and len(u["humanized"].split()) >= 12]
     fixed_long = sum(1 for u in long_body if (decisions.get(u["id"]) or {}).get("fixed"))
@@ -1012,8 +1084,30 @@ def quality_report(plan: dict[str, Any], decisions: dict[str, Any], result: dict
     if unc:
         lines.append("- 未标引用的硬事实：" + "、".join(x["text"] for x in unc))
     lines += [f"- ⚠ {uid}：{'；'.join(fs)}" for uid, fs in result["style"].items()]
+    lines += [f"- ⚠ {uid}：{'；'.join(fs)}" for uid, fs in sources.items()]
+    for uid, (dropped, added) in sent.items():
+        lines += [f"- ⚠ {uid} 整句删掉降AI句：「{x}」" for x in dropped]
+        lines += [f"- ⚠ {uid} 新增独立短句：「{x}」" for x in added]
     lines.append("")
     return "\n".join(lines)
+
+
+def heading_rows(plan: dict[str, Any], texts: dict[str, str], keywords: list[str], row, mark) -> None:
+    """Headings keep the humanized wording by default; only lost outline keywords go back in."""
+    heads = [u for u in plan["units"] if u["kind"] in HEADING_KINDS]
+    locked = [u for u in heads if u.get("locked")]
+    if locked:
+        expect = lambda u: plan["title"] if u["kind"] == "h1" and plan.get("title") else u["original"]
+        row("锁定标题沿用原文（--lock-headings）", mark(all(texts[u["id"]] == expect(u) for u in locked), f"{len(locked)} 个"))
+    free = [u for u in heads if not u.get("locked")]
+    kept = [u for u in free if texts[u["id"]].strip() == u["humanized"].strip()]
+    rolled = [u["id"] for u in free if u["humanized"].strip() and norm(texts[u["id"]]) == norm(u["original"])
+              and norm(u["original"]) != norm(u["humanized"])]
+    row("标题保留降AI文字", mark(not rolled, f"{len(kept)}/{len(free)} 个原样保留"
+                                + (f"；整句回滚成原文：{'、'.join(rolled)}（只补关键词，不要回滚）" if rolled else "")))
+    lost = [f"{u['id']} 丢了「{'、'.join(k)}」" for u in free for k in [heading_lost_keywords(texts[u["id"]], u["original"], keywords)] if k]
+    if keywords:
+        row("标题保留大纲关键词", mark(not lost, "；".join(lost) or "全部保留"))
 
 
 def format_only_quality_report(plan: dict[str, Any], decisions: dict[str, Any], result: dict[str, Any]) -> str:
@@ -1032,8 +1126,8 @@ def format_only_quality_report(plan: dict[str, Any], decisions: dict[str, Any], 
     def mark(ok: bool, text: str) -> str:
         return ("✅ " if ok else "❌ ") + text
 
-    h1_ok = (result["texts"][plan["units"][0]["id"]] == plan["title"]) if (plan["units"] and plan["units"][0]["kind"] == "h1" and plan["title"]) else True
-    h1_text = plan["title"] or "（无 H1）"
+    head_lines: list[str] = []
+    heading_rows(plan, result["texts"], [], lambda name, val: head_lines.append(f"| {name} | {val} |"), mark)
     inv_keys = ("图片", "媒体文件", "文本框", "表格", "批注")
     inv_ok = all(result["inventory"].get(k, 0) == inv0.get(k, 0) for k in inv_keys)
     inv_summary = "，".join(f"{k} {result['inventory'].get(k, 0)}/{inv0.get(k, 0)}" for k in inv_keys)
@@ -1055,7 +1149,7 @@ def format_only_quality_report(plan: dict[str, Any], decisions: dict[str, Any], 
         f"- 原文链接 {len(orig_links)} 个：{links_header}", "",
         "| 检查项 | 纯格式还原 |",
         "| --- | --- |",
-        f"| H1 = 原文标题 | {mark(h1_ok, h1_text)} |",
+        *head_lines,
         f"| 结构（标题/列表/表格沿用原文） | {mark(True, unit_count)} |",
         f"| 图片/文本框/表格/批注与原文一致 | {mark(inv_ok, inv_summary)} |",
         f"| 链接锚文本与目标 | {mark(not result['problems'], link_summary)} |",
@@ -1077,10 +1171,10 @@ def format_only_quality_report(plan: dict[str, Any], decisions: dict[str, Any], 
 
 def change_notes(plan: dict[str, Any], decisions: dict[str, Any]) -> str:
     lines = [f"# 修改说明：{plan['title']}", "", "只列出相对降AI版有改动的单元。", ""]
+    texts = restored_texts(plan, decisions)["texts"]
     for u in plan["units"]:
         d = decisions.get(u["id"])
-        new = (plan["title"] if u["kind"] == "h1" else u["original"] if u.get("locked")
-               else (d.get("minimal") if d else None) or u["humanized"] or u["original"])
+        new = texts[u["id"]]
         if new.strip() == u["humanized"].strip():
             continue
         tag = "（知识修正）" if d and d.get("fixed") else ""
@@ -1163,6 +1257,9 @@ def main() -> int:
     pp.add_argument("--vault", help="知识库目录；不给 --record 时按 H1 标题查找写作记录")
     pp.add_argument("--work", help="过程目录，默认 <写作记录>/降AI还原/<降AI文件名>")
     pp.add_argument("--format-only", action="store_true", help="纯格式还原模式：只套原文骨架与链接，不做知识库复核与写回")
+    pp.add_argument("--lock-headings", choices=["none", "h1", "outline"], default="none",
+                    help="标题锁定：none（默认，保留降AI标题，只补丢失的大纲关键词）；h1（H1 用大纲 title_or_topic）；"
+                         "outline（H1 + 大纲 H2/H3 沿用原文，旧行为，会推高 AI 率）")
     pp.add_argument("--force", action="store_true")
     for name in ("build", "finalize"):
         sp = sub.add_parser(name)
